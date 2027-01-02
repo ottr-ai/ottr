@@ -642,6 +642,36 @@ describe("buildOmpArgs", () => {
 		]);
 	});
 
+	test("the read-guard extension rides beside the overlay (OTTR-1793)", () => {
+		// --extension is repeatable: a retro run loads tracker and guard, a check run
+		// (null extensionPath) loads only the guard.
+		expect(
+			buildOmpArgs({
+				sessionDir: "S",
+				extensionPath: null,
+				resumeId: null,
+				tools: "read,grep,glob",
+				config: "ext/check.yml",
+				guardConfig: "server/proj/check-guard.yml",
+				guardExtension: "ext/read-guard.ts",
+			}).slice(0, 13),
+		).toEqual([
+			"-p",
+			"--mode",
+			"json",
+			"--session-dir",
+			"S",
+			"--tools",
+			"read,grep,glob",
+			"--config",
+			"ext/check.yml",
+			"--config",
+			"server/proj/check-guard.yml",
+			"--extension",
+			"ext/read-guard.ts",
+		]);
+	});
+
 	test("the no-discovery overlay ships next to the extension", () => {
 		// A missing file makes every run die at omp startup, so pin its presence.
 		expect(existsSync(NO_DISCOVERY_CONFIG)).toBe(true);

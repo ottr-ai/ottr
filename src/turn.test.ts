@@ -43,6 +43,7 @@ import { deflateSync } from "node:zlib";
 import createTracker from "../extension/tracker.ts";
 import { keyMark } from "./apiKeys.ts";
 import { applyInboxSweepRows, createApp, releaseUsageHolds } from "./app.ts";
+import { CHECK_GUARD_FOLDERS_ENV, checkGuardFolders } from "./checkGuard.ts";
 import {
 	CODE_SCAN_ALERTS_FILE,
 	CODE_SCAN_FALLBACK_MARKER,
@@ -271,6 +272,7 @@ interface Recorded {
 		config?: string | null;
 		sessionDir?: string;
 		guardConfig?: string | null;
+		guardExtension?: string | null;
 		skills?: string | null;
 		extensionPath?: string | null;
 		model?: string | null;
@@ -1044,6 +1046,15 @@ describe("turn loop", () => {
 		const run = record.runs[0]!;
 		expect(run.prompt).toContain("the weekly retro");
 		expect(run.board).toBeNull();
+		expect(run.stripBoard).toBe(true);
+		expect(run.tools).toBe("read,grep,glob,report_outcome,propose_task");
+		expect(run.config).toBe(join(dirname("ext.ts"), "retro.yml"));
+		expect(run.skills).toBe("retro");
+		// OTTR-1793: every retro carries the read guard — the folder list env rides the
+		// run env, the guard extension loads beside the tracker extension, and a host
+		// retro (no worker, no microVM) also carries the overlay config.
+		expect(run.guardExtension).toBe(join(dirname("ext.ts"), "read-guard.ts"));
+		expect(run.guardConfig).toBe(join(store.serverDir, "check-guard.yml"));
 		expect(run.env).toEqual({
 			OTTR_RETRO: "1",
 			OTTR_PROJECTS: store.name,
@@ -1055,11 +1066,10 @@ describe("turn loop", () => {
 			OTTR_RETRO_PROJECT: store.name,
 			// The catalog the proposal's model is checked against at record time.
 			OTTR_MODELS: "zai/glm-5.3-flash",
+			[CHECK_GUARD_FOLDERS_ENV]: JSON.stringify(
+				checkGuardFolders(process.env, store.serverDir),
+			),
 		});
-		expect(run.stripBoard).toBe(true);
-		expect(run.tools).toBe("read,grep,glob,report_outcome,propose_task");
-		expect(run.config).toBe(join(dirname("ext.ts"), "retro.yml"));
-		expect(run.skills).toBe("retro");
 
 		// The proposal is a held child card.
 		const kids = (await store.listTasks()).filter(
@@ -22827,6 +22837,14 @@ describe("review findings check", () => {
 		expect(check.sessionDir).toBe(store.checkSessionsDir);
 		// OTTR-985: the check's read tool refuses server-only paths via the guard overlay.
 		expect(check.guardConfig).toBe(join(store.serverDir, "check-guard.yml"));
+		// OTTR-1793: the check loads the read-guard extension and the folder list env,
+		// so a read path list and a rooted-above search meet the same refusal.
+		expect(check.guardExtension).toBe(join(dirname("ext.ts"), "read-guard.ts"));
+		const guardFolders: unknown = JSON.parse(
+			check.env!.OTTR_CHECK_GUARD_FOLDERS!,
+		) as unknown;
+		expect(Array.isArray(guardFolders)).toBe(true);
+		expect(guardFolders).toContain(store.serverDir);
 		// The check opts out of the deployment memory overlay: check.yml says
 		// memory.backend: off, and null (not undefined) skips the overlay (OTTR-986).
 		expect(check.memoryConfigPath).toBeNull();
@@ -26320,6 +26338,14 @@ describe("work card check", () => {
 		expect(check.sessionDir).toBe(store.checkSessionsDir);
 		// OTTR-985: the check's read tool refuses server-only paths via the guard overlay.
 		expect(check.guardConfig).toBe(join(store.serverDir, "check-guard.yml"));
+		// OTTR-1793: the check loads the read-guard extension and the folder list env,
+		// so a read path list and a rooted-above search meet the same refusal.
+		expect(check.guardExtension).toBe(join(dirname("ext.ts"), "read-guard.ts"));
+		const guardFolders: unknown = JSON.parse(
+			check.env!.OTTR_CHECK_GUARD_FOLDERS!,
+		) as unknown;
+		expect(Array.isArray(guardFolders)).toBe(true);
+		expect(guardFolders).toContain(store.serverDir);
 		// The check opts out of the deployment memory overlay (OTTR-986).
 		expect(check.memoryConfigPath).toBeNull();
 		expect(check.model).toBe("zai/glm-5.3-flash:medium");

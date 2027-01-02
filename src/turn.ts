@@ -9,7 +9,12 @@ import { acceptanceReachError, projectRootsFor } from "./acceptanceReach.ts";
 import { keyLimited, keyLimitedCards, keyMark } from "./apiKeys.ts";
 import type { ensureProjectPackages } from "./apt.ts";
 import { leadFingerprint, leadTitleKey } from "./auditLeads.ts";
-import { ensureCheckGuardOverlay } from "./checkGuard.ts";
+import {
+	CHECK_GUARD_FOLDERS_ENV,
+	checkGuardExtensionPath,
+	checkGuardFolders,
+	ensureCheckGuardOverlay,
+} from "./checkGuard.ts";
 import {
 	CODE_SCAN_ALERTS_FILE,
 	CODE_SCAN_FALLBACK_MARKER,
@@ -9663,6 +9668,15 @@ export function createTurnLoop(
 			env: {
 				...route.turnEnv.env,
 				...marks,
+				// OTTR-1793: every retro run reads worker-written text (REVIEW.md, the diff,
+				// the report) with an unconfined read tool, so each retro carries the read
+				// guard: the overlay configures omp's approval gate, the extension closes
+				// the list and search shapes that gate keys per whole path.
+				...(idn.retroCard && {
+					[CHECK_GUARD_FOLDERS_ENV]: JSON.stringify(
+						checkGuardFolders(process.env, store.serverDir),
+					),
+				}),
 				// PATH last, so an env.txt value can never shadow the tools link dir.
 				...(route.prep?.pathDir
 					? { PATH: `${route.prep.pathDir}:${process.env.PATH ?? ""}` }
@@ -9676,9 +9690,12 @@ export function createTurnLoop(
 			// OTTR-994: the identity key survives stripBoard on the worker request.
 			project: store.name,
 			...turnRunTools(idn),
-			// A retro works on the host of the board, and its prompt quotes its card.
-			...(limited &&
-				idn.retroCard && { guardConfig: await hostReadGuard(store, id) }),
+			// A retro works on the host of the board, and its prompt quotes its card,
+			// so each one carries the read guard (OTTR-1793).
+			...(idn.retroCard && {
+				guardConfig: await hostReadGuard(store, id),
+				guardExtension: checkGuardExtensionPath(ops.extensionPath),
+			}),
 			dataRoot: store.dataRoot,
 			logPath: await store.logPath(id),
 			onLog: () => ops.notifyLog(name, id),
@@ -16764,6 +16781,14 @@ Do not push: the server pushes with its stored credentials.`;
 			// The read guard (OTTR-985): a symlinked REVIEW.md naming server-only state is
 			// refused by the read tool instead of rendered into the transcript and the log.
 			guardConfig: await hostReadGuard(st.store, st.id),
+			// OTTR-1793: the guard extension checks each part of a read path list and the
+			// reach of a search; omp's approval gate keys a list per whole path.
+			guardExtension: checkGuardExtensionPath(ops.extensionPath),
+			env: {
+				[CHECK_GUARD_FOLDERS_ENV]: JSON.stringify(
+					checkGuardFolders(process.env, st.store.serverDir),
+				),
+			},
 			extensionPath: null,
 			resumeId: null,
 			// The check reads worker-written text (REVIEW.md, the diff, the report) as

@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import { boardOmpHome } from "./login.ts";
 
@@ -48,6 +48,17 @@ export function checkGuardFolders(
 	}
 	return folders;
 }
+
+/** The path of the read-guard extension (extension/read-guard.ts), which the board's runs
+ * load next to their own extension: it checks each part of a read path list and the reach
+ * of a search against the overlay's folders, which omp's approval gate keys per whole path. */
+export function checkGuardExtensionPath(extensionPath: string): string {
+	return join(dirname(extensionPath), "read-guard.ts");
+}
+
+/** The env name the read-guard extension (extension/read-guard.ts) reads the folders from:
+ * one JSON array, the same `checkGuardFolders` list the overlay configures. */
+export const CHECK_GUARD_FOLDERS_ENV = "OTTR_CHECK_GUARD_FOLDERS";
 
 /** The overlay's YAML: one double-quoted path per line (JSON scalars are valid YAML). */
 export function checkGuardYaml(folders: string[]): string {
