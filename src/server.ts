@@ -34,6 +34,7 @@ import {
 	serverTurnCacheRoot,
 	sweepCacheRootsLog,
 } from "./cachesweep.ts";
+import { closeStateDirs } from "./closedState.ts";
 import { logError, trapCrashes } from "./crash.ts";
 import { pidAlive, StoreLockedError } from "./dblock.ts";
 import { devNullGuard } from "./devNullGuard.ts";
@@ -692,6 +693,13 @@ if (
 		"OTTR_SERVER_DATA_DIR is not set: project databases stay on the worker-shared data dir (OTTR_DATA_DIR)",
 	);
 }
+
+for (const line of closeStateDirs([
+	join(resolve(STATE_DIR), ".tasks"),
+	process.env.OTTR_SERVER_DATA_DIR,
+	process.env.OTTR_BACKUP_DIR,
+]))
+	console.error(`other users can open the state folder ${line}`);
 
 // R5-1 (docs/specs/pinned-origin-url.md): when a worker boundary exists (OTTR_DATA_DIR is
 // the shared volume the workers mount read-write), a local pinned origin under a

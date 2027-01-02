@@ -2433,6 +2433,11 @@ Server-only, in `/app/.tasks/projects/<project>/` on the `ottr-state` volume:
 Shared, in `/data/<project>/` on the `ottr-data` volume: sessions, logs, images,
 handoffs, quarantine, release notes and the project icon.
 
+At each start, the board gives its state folder (`/app/.tasks`), `OTTR_SERVER_DATA_DIR` and
+`OTTR_BACKUP_DIR` the mode `0700`. A merge turn runs in the server container as the user of
+its project, so without this step it could read the databases of all projects. The boot log
+names a folder that stays open.
+
 Why: a worker can write each file on `/data`. With this split, such a worker cannot change
 the release command or other settings that the server runs. It cannot change the trusted
 paths of a task or the git config of a fork cache.

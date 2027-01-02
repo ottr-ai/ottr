@@ -106,6 +106,10 @@ const foreignFile = join(smokeTmp, "other-program.txt");
 writeFileSync(foreignFile, "x");
 utimesSync(foreignFile, 1, 1);
 const tempEnv = { TMPDIR: smokeTmp, TEMP: smokeTmp, TMP: smokeTmp };
+// A state folder that came from Windows has the mode 0777. The boot must close it.
+const stateDir = join(roots, "state", ".tasks");
+mkdirSync(stateDir, { recursive: true });
+chmodSync(stateDir, 0o777);
 // Boot from a copy holding only what the image ships, not the checkout: fd1c133's
 // static scripts/demo-data.ts import booted fine here (scripts/ exists in the
 // checkout) and crashed every deployed image at boot, because Dockerfile.worker
@@ -374,6 +378,8 @@ try {
 		throw new Error(
 			"the boot deleted an old file of another program in the temp dir",
 		);
+	if (process.platform !== "win32" && (statSync(stateDir).mode & 0o077) !== 0)
+		throw new Error("the boot left its state folder open to other users");
 	console.log(`boot-smoke: / and /api/boot ok on :${port}`);
 	child.kill();
 	await child.exited;

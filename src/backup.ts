@@ -321,7 +321,7 @@ export async function runBackup(o: {
 	sources: BackupSource[];
 	refuseBelow: readonly string[];
 }): Promise<BackupResult> {
-	mkdirSync(o.dir, { recursive: true });
+	mkdirSync(o.dir, { recursive: true, mode: 0o700 });
 	// The real path, checked after mkdir: a link can point into a root after the boot check.
 	const dir = realpathSync(o.dir);
 	const root = rootBelow([dir], o.refuseBelow);

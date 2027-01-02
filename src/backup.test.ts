@@ -9,6 +9,7 @@ import {
 	readFileSync,
 	renameSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -469,6 +470,9 @@ describe("backupSources", () => {
 					sources: backupSources(gstore, [store]),
 				});
 				expect(first.failed).toEqual([]);
+				// Another user of the computer must not read the copies.
+				if (process.platform !== "win32")
+					expect(statSync(dir).mode & 0o777).toBe(0o700);
 			} finally {
 				await store.close();
 			}
