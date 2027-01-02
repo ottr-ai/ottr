@@ -7898,6 +7898,7 @@ describe("turn settleReviews", () => {
 			const { store, loop } = await setupWith(record, {});
 			// The env var binds at store open: tasks.db and its WAL live in the
 			// server dir (the compose layout), never under <proj>/.tasks.
+			// The tick reads the store's write mark, so the layout does not matter.
 			expect(store.serverDir.startsWith(serverData)).toBe(true);
 			expect(existsSync(join(store.serverDir, "tasks.db-wal"))).toBe(true);
 			// Settle the fingerprint baseline: the first refresh cycle's flag edge
@@ -7910,9 +7911,9 @@ describe("turn settleReviews", () => {
 				calm = record.publishSoon === seen ? calm + 1 : 0;
 			}
 			const base = record.publishSoon;
-			// A raw store write (no publishSoon) moves the server-dir WAL. Settings,
+			// A raw store write (no publishSoon) moves the store's write mark. Settings,
 			// not a card: a fresh work card would be dispatched by the same tick, and
-			// the dispatch's own publish calls would mask the WAL check under test.
+			// the dispatch's own publish calls would mask the write check under test.
 			await store.setSettings({ releaseCommand: "bin release" });
 			await loop.scheduleTick();
 			await flushPromises();
@@ -7923,7 +7924,7 @@ describe("turn settleReviews", () => {
 		}
 	});
 
-	test("a slot write ships on the next tick through the global WAL (OTTR-1670)", async () => {
+	test("a slot write ships on the next tick through the global write mark (OTTR-1670)", async () => {
 		const root = mkdtempSync(join(tmpdir(), "turn-test-global-"));
 		dirs.push(root);
 		const global = await GlobalStore.open(root);
@@ -7950,9 +7951,9 @@ describe("turn settleReviews", () => {
 			await loop.scheduleTick();
 			await flushPromises();
 			expect(record.publishSoon).toBe(quiet);
-			// The slot tables live in the global database: the acquire writes its
-			// WAL, and the next tick publishes. The watch list must hold the
-			// global file, or this stays quiet and fails here.
+			// The slot tables live in the global database: the acquire moves its
+			// write mark, and the next tick publishes. The tick must read the
+			// global store, or this stays quiet and fails here.
 			expect(
 				await global.gateSlotAcquire({
 					project: store.name,

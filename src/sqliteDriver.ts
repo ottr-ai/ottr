@@ -7,6 +7,19 @@ export interface SQLiteChanges {
 }
 
 const MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
+const WRITE_VERBS =
+	/\b(insert|update|delete|replace|vacuum|create|alter|drop|attach|detach|reindex)\b/i;
+
+/**
+ * True when the statement text names a write verb. Both drivers use it for `exec()`, which
+ * has no row count, and the PostgreSQL driver for `dataRev` (the task-list cache,
+ * docs/specs/task-list-cache.md). Every DML and DDL statement must name its verb, so a
+ * missed bump is impossible; a verb inside a comment or a function name only costs one
+ * extra rebuild.
+ */
+export function isWriteSql(text: string): boolean {
+	return WRITE_VERBS.test(text);
+}
 
 function exactInteger(value: number | bigint): number | bigint {
 	return typeof value === "bigint" &&
@@ -27,6 +40,9 @@ export function sqliteNumber(value: number | bigint): number {
 /** One Bun.SQL SQLite connection. StoreQueue owns operation and transaction order. */
 export class SQLiteDatabase {
 	private readonly sql: SQL;
+	/** Moves on each write that changed data (docs/specs/postgres-backend.md "Store write
+	 * mark"): the scheduler tick and the /api/state cache compare it (OTTR-1584). */
+	writeMark = 0;
 
 	constructor(path: string) {
 		this.sql = new SQL({
@@ -67,6 +83,7 @@ export class SQLiteDatabase {
 		const id = result.lastInsertRowid;
 		if (id !== null && typeof id !== "number" && typeof id !== "bigint")
 			throw new TypeError("SQLite returned an invalid lastInsertRowid");
+		if (result.affectedRows > 0) this.writeMark++;
 		return {
 			changes: result.affectedRows,
 			lastInsertRowid: id === null ? 0 : exactInteger(id),
@@ -75,6 +92,8 @@ export class SQLiteDatabase {
 
 	async exec(text: string): Promise<void> {
 		await this.sql.unsafe(text).simple();
+		// A temp table is connection bookkeeping (the task-list journal), not stored data.
+		if (isWriteSql(text) && !/\btemp\./i.test(text)) this.writeMark++;
 	}
 
 	async rollback(): Promise<void> {

@@ -2034,6 +2034,12 @@ export class ProjectStore {
 		return this.queue.transaction(work, { replay: false });
 	}
 
+	/** Moves on each write that changed data. The scheduler tick and the /api/state
+	 * cache compare it to see a write that did not publish (OTTR-1584). */
+	get writeMark(): number {
+		return this.db.writeMark;
+	}
+
 	static async init(projectPath: string): Promise<ProjectStore> {
 		const root = resolve(projectPath);
 		const tasksDir = tasksDirFor(root);

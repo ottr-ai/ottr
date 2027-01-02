@@ -2790,29 +2790,6 @@ export function fenced(text: string): string {
 	return `${fence}\n${text}\n${fence}`;
 }
 
-// One WAL fingerprint pass (OTTR-884): size and mtime per watched file,
-// "absent" allowed; true when any file changed against `seen`. The tick
-// watches every project's tasks.db-wal and, since OTTR-1670, the global
-// tracker.db-wal, so the caller owns the list, the map owns the baseline.
-export function walsChanged(
-	paths: readonly string[],
-	seen: Map<string, string>,
-): boolean {
-	let moved = false;
-	for (const wal of paths) {
-		let mark: string;
-		try {
-			const st = statSync(wal, { throwIfNoEntry: false });
-			mark = st === undefined ? "absent" : `${st.size}:${st.mtimeMs}`;
-		} catch {
-			mark = "absent";
-		}
-		const was = seen.get(wal);
-		if (was !== undefined && was !== mark) moved = true;
-		seen.set(wal, mark);
-	}
-	return moved;
-}
 export function createTurnLoop(
 	projects: Map<string, TurnProject>,
 	ops: TurnOps,
@@ -4622,11 +4599,10 @@ export function createTurnLoop(
 	}
 
 	/** The 5 s tick: quiet unless a store write landed since the last tick. The
-	 * write check is the SQLite WAL fingerprint of every project's database —
-	 * complete by construction (every write touches the WAL), so no write path
-	 * can miss its publish: mid-run writes (session entry, branch writes, turn
-	 * rows, review findings) and later writers (supervisor, watch) ship within
-	 * one tick, the same bound the removed unconditional publish gave. */
+	 * write check is each store's write mark (OTTR-884, OTTR-1584): the database
+	 * driver moves it on every write that changed data, on SQLite and PostgreSQL,
+	 * so mid-run writes (session entry, branch writes, turn rows, review findings)
+	 * and later writers (supervisor, watch) ship within one tick. */
 	async function scheduleTick(): Promise<void> {
 		if (ops.stopping?.() === true) return;
 		// OTTR-1387: the tick's gate-slot pass (hold refresh; the reap keeps its minute cadence).
@@ -4635,22 +4611,18 @@ export function createTurnLoop(
 		await scheduleDispatch();
 	}
 
-	const walSeen = new Map<string, string>();
+	let seenWrites: string | undefined;
 	function boardWritesLanded(): boolean {
-		// The gate-slot tables live in the global database (OTTR-1670), so its
-		// WAL joins the watched project files: a slot write ships within one
-		// tick. Null on PostgreSQL and in fakes without the wiring — the view
-		// then changes with the next other frame.
-		const globalWal = ops.gateGlobal?.()?.walPath ?? undefined;
-		return walsChanged(
-			[
-				...[...projects.values()].map((e) =>
-					join(e.store.serverDir, "tasks.db-wal"),
-				),
-				...(globalWal === undefined ? [] : [globalWal]),
-			],
-			walSeen,
-		);
+		// The gate-slot tables live in the global database (OTTR-1670), so its mark
+		// joins the project stores': a slot write ships within one tick. Fakes
+		// without the wiring carry no global store.
+		const writes = [
+			...Array.from(projects.values(), (e) => e.store.writeMark),
+			ops.gateGlobal?.()?.writeMark,
+		].join();
+		const landed = seenWrites !== undefined && writes !== seenWrites;
+		seenWrites = writes;
+		return landed;
 	}
 
 	async function scheduleDispatch(): Promise<void> {

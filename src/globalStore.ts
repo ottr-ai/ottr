@@ -198,17 +198,7 @@ function toApiKey(row: ApiKeyDbRow): ApiKeyRow {
 export class GlobalStore {
 	private readonly queue: StoreQueue;
 
-	/** Server-only, SQLite only: the WAL file this store writes
-	 *  (<root>/.tasks/tracker.db-wal). The state tick fingerprints it like the
-	 *  project WALs, so a slot write ships within one tick (OTTR-1670). Null
-	 *  on PostgreSQL, which has no file to watch. */
-	readonly walPath: string | null;
-
-	private constructor(
-		private db: StoreDatabase,
-		walPath: string | null,
-	) {
-		this.walPath = walPath;
+	private constructor(private db: StoreDatabase) {
 		this.queue =
 			db instanceof PostgresDatabase
 				? db.createQueue()
@@ -224,7 +214,7 @@ export class GlobalStore {
 			const db = await getPostgresDatabase("ottr_global");
 			try {
 				await initializeGlobalSchema(db);
-				return new GlobalStore(db, null);
+				return new GlobalStore(db);
 			} catch (error) {
 				await db.close();
 				throw error;
@@ -307,7 +297,7 @@ export class GlobalStore {
 					throw error;
 				}
 			}
-			return new GlobalStore(db, `${dbPath}-wal`);
+			return new GlobalStore(db);
 		} catch (error) {
 			await closeLocked(db);
 			throw error;
@@ -317,6 +307,12 @@ export class GlobalStore {
 	async transaction<T>(work: () => T | Promise<T>): Promise<T> {
 		// Public callbacks can have external effects. Never repeat them after connection loss.
 		return this.queue.transaction(work, { replay: false });
+	}
+
+	/** Moves on each write that changed data. The scheduler tick reads it, so a slot
+	 * write ships within one tick (OTTR-1670, OTTR-1584). */
+	get writeMark(): number {
+		return this.db.writeMark;
 	}
 
 	async get<T>(key: string): Promise<T | null> {

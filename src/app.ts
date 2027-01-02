@@ -6206,32 +6206,13 @@ export async function createApp(deps: AppDeps) {
 		version: number;
 		promise: Promise<StateCacheEntry>;
 	} | null = null;
-	// OTTR-884: the cache also invalidates when any store write landed since the
-	// build, detected through each project's SQLite WAL fingerprint. A raw store
-	// write (no publishSoon — fixture writes, the supervisor's smaller calls)
-	// moves the WAL, so the next GET rebuilds instead of serving a frame that
-	// predates the write. Quiet boards keep the TTL cache: a still WAL means the
-	// frame is as fresh as the last build.
-	let buildWalMark = "";
-	const storePaths = (): string[] => [
-		...Array.from(deps.projects.values(), (e) =>
-			// The db lives in the store's server dir (serverDirFor): OTTR_SERVER_DATA_DIR
-			// moves it off the project's .tasks (compose layout).
-			join(e.store.serverDir, "tasks.db-wal"),
-		),
-	];
-	function storeWalMark(): string {
-		let mark = "";
-		for (const p of storePaths()) {
-			let st: import("node:fs").Stats | undefined;
-			try {
-				st = statSync(p, { throwIfNoEntry: false });
-			} catch {
-				st = undefined;
-			}
-			mark += `${p}:${st === undefined ? "absent" : `${st.size}:${st.mtimeMs}`};`;
-		}
-		return mark;
+	// OTTR-884: the cache also invalidates when a project store took a write since
+	// the build started, read from each store's write mark (OTTR-1584: on SQLite and
+	// PostgreSQL). A raw store write (no publishSoon — fixture writes, the
+	// supervisor's smaller calls) moves it, so the next GET rebuilds instead of
+	// serving a frame that predates the write. Quiet boards keep the TTL cache.
+	function storeWriteMark(): string {
+		return Array.from(deps.projects.values(), (e) => e.store.writeMark).join();
 	}
 
 	void (await memoryHealthTick(true));
@@ -9759,6 +9740,8 @@ export async function createApp(deps: AppDeps) {
 	// lands mid-build keeps the next read honest: its bump mismatches and rebuilds.
 	type StateCacheEntry = {
 		version: number;
+		/** storeWriteMark() before the build read the stores. */
+		writeMark: string;
 		builtAt: number;
 		state: StateResponse;
 		/** OTTR-965: per-row summaries the alert diff reads (summary left TaskCard). */
@@ -9817,7 +9800,10 @@ export async function createApp(deps: AppDeps) {
 		}
 		// Captured before the body runs, so the slot can carry the exact version this
 		// build serves: a mid-build bump mismatches it at completion and at join time.
+		// The write mark too: a store write that lands mid-build leaves the frame stale
+		// for the next read.
 		const version = stateVersion;
+		const writeMark = storeWriteMark();
 		const built = (async (): Promise<StateCacheEntry> => {
 			// Test seam: park every build at its start, so a test keeps it in flight
 			// across a guaranteed window (production never sets it).
@@ -9864,6 +9850,7 @@ export async function createApp(deps: AppDeps) {
 					: null;
 			const entry: StateCacheEntry = {
 				version,
+				writeMark,
 				builtAt: Date.now(),
 				state,
 				summaries,
@@ -9882,9 +9869,6 @@ export async function createApp(deps: AppDeps) {
 			// stale install harmless, but pointless.
 			if (version === stateVersion) {
 				stateCache = entry;
-				// Record the write fingerprint at build time: a later WAL move (any
-				// store write) invalidates this frame for the GET path (OTTR-884).
-				buildWalMark = storeWalMark();
 				// One increment per completed rebuild, GET-triggered or published (OTTR-866).
 				builds++;
 			}
@@ -9913,7 +9897,7 @@ export async function createApp(deps: AppDeps) {
 			c.version === stateVersion &&
 			c.state.orphansError === null &&
 			Date.now() - c.builtAt < STATE_CACHE_TTL_MS &&
-			storeWalMark() === buildWalMark
+			storeWriteMark() === c.writeMark
 		)
 			return c;
 		return stateBuild();

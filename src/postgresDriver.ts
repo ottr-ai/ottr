@@ -1,7 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type ReservedSQL, SQL } from "bun";
 import { databaseConfig, safeDatabaseError } from "./postgresConfig.ts";
-import type { SQLiteChanges, SQLiteDatabase } from "./sqliteDriver.ts";
+import {
+	isWriteSql,
+	type SQLiteChanges,
+	type SQLiteDatabase,
+} from "./sqliteDriver.ts";
 import { StoreQueue, type StoreQueueScope } from "./storeQueue.ts";
 
 export type StoreDatabase = SQLiteDatabase | PostgresDatabase;
@@ -10,18 +14,6 @@ export type StoreDatabase = SQLiteDatabase | PostgresDatabase;
 const LOCK_CLASS = 0x4f545452;
 const LOCK_OBJECT = 0x50474244;
 const MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
-const WRITE_VERBS =
-	/\b(insert|update|delete|replace|vacuum|create|alter|drop|attach|detach|reindex)\b/i;
-
-/**
- * True when the statement text names a write verb: the bump signal for `dataRev` and with
- * it the task-list cache of a PostgreSQL store (docs/specs/task-list-cache.md). Every DML
- * and DDL statement must name its verb, so a missed bump is impossible; a verb inside a
- * comment or a function name only costs one extra cache rebuild.
- */
-export function isWriteSql(text: string): boolean {
-	return WRITE_VERBS.test(text);
-}
 
 const GENERATED_IDS: Record<string, true> = {
 	turns: true,
@@ -650,6 +642,9 @@ export class PostgresDatabase {
 	/** Bumped after every successful write-shaped run/exec; ProjectStore's task-list
 	 * cache compares it to detect writes (docs/specs/task-list-cache.md). */
 	dataRev = 0;
+	/** Like SQLiteDatabase.writeMark. Unlike dataRev, a write that changed no row does not
+	 * move it, so an idle scheduler tick stays quiet (OTTR-1584). */
+	writeMark = 0;
 	private readonly owner: PostgresBackend;
 	private closed = false;
 
@@ -703,12 +698,16 @@ export class PostgresDatabase {
 			return { changes: rows.affectedRows, lastInsertRowid: id };
 		});
 		if (isWriteSql(text)) this.dataRev++;
+		if (result.changes > 0) this.writeMark++;
 		return result;
 	}
 
 	async exec(text: string): Promise<void> {
 		await this.rows(text, []);
-		if (isWriteSql(text)) this.dataRev++;
+		if (isWriteSql(text)) {
+			this.dataRev++;
+			this.writeMark++;
+		}
 	}
 	async rollback(): Promise<void> {
 		// A list read inside the transaction can have cached uncommitted rows, and the queue

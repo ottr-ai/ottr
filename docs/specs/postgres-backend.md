@@ -175,6 +175,23 @@ It stops new background work and publication timers, then awaits accepted work a
 Server shutdown and test fixtures await this method before they close stores.
 An accepted background error remains visible. Store closure must not cause a detached database read.
 
+### Store write mark (OTTR-1584)
+
+The server must see each store write that did not call `publishSoon()`. Two places read this signal:
+
+- The scheduler tick publishes the state when a write changed data since the last tick. It reads the marks of all project stores and of the global store.
+- The `/api/state` cache builds a new frame when a project store changed since the start of the last build.
+
+Each database connection of a store keeps a write mark, a number that starts at 0:
+
+- `run()` moves the mark when the statement changed one row or more.
+- `exec()` moves the mark when the statement names a write verb and no temporary table.
+- A statement that changed no row does not move the mark. A transaction control statement does not move it.
+
+`ProjectStore.writeMark` and `GlobalStore.writeMark` show the mark. The mark replaces the stat of the SQLite WAL file, which PostgreSQL does not have. It moves at the statement, not at the commit. All reads go through the store queue, so a read that follows a mark move sees the committed rows.
+
+The `/api/state` cache takes the mark before the build reads the stores. Thus a write during a build makes the next read build a new frame. A new data write path must use `run()` or `exec()`.
+
 ### Current store-internal read/write inventory
 
 This inventory records synchronous groups that can interleave after an async conversion. It also records existing transactions and grouped writes that require a preserved boundary.

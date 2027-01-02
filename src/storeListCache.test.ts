@@ -179,8 +179,16 @@ describe("ProjectStore.listTasks cache (OTTR-1438)", () => {
 		await fc.assert(
 			fc.asyncProperty(fc.array(opArb, { maxLength: 30 }), async (ops) => {
 				for (const op of ops) {
+					const before = await store.listTasksUncached();
+					const mark = store.writeMark;
 					await apply(op);
+					// OTTR-1584: a changed list moved the write mark, and a list read (with its
+					// temp journal cleanup) never moves it.
+					const written = store.writeMark;
 					const listed = await store.listTasks();
+					expect(store.writeMark).toBe(written);
+					if (!Bun.deepEquals(before, await store.listTasksUncached()))
+						expect(written).toBeGreaterThan(mark);
 					expect(listed).toEqual(await store.listTasksUncached());
 					expect(listed.map((task) => task.id)).toEqual(
 						await idsInOrder(store),

@@ -2,8 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
-import { isWriteSql, PostgresDatabase } from "./postgresDriver.ts";
-import { sqliteNumber } from "./sqliteDriver.ts";
+import { PostgresDatabase } from "./postgresDriver.ts";
+import { isWriteSql, sqliteNumber } from "./sqliteDriver.ts";
 import { StoreQueue } from "./storeQueue.ts";
 import {
 	createPostgresFixture,

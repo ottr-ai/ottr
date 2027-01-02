@@ -191,12 +191,18 @@ import {
 import { ProjectStore } from "./store.ts";
 import { prFeedbackReason } from "./supervisor.ts";
 import { sweepSeenOps } from "./sweepSeen.ts";
+import {
+	createPostgresFixture,
+	readPostgresTestConfig,
+} from "./test/postgres.ts";
 import fc from "./test/properties.ts";
 import { holdsSmallFindingsOf } from "./test/smallFindings.ts";
 import {
 	installSshKeygenStub,
 	removeSshKeygenStub,
 } from "./test/sshKeygenStub.ts";
+import { spawnStoreChild } from "./test/storeChild.ts";
+import { writeMarkScenario } from "./test/writeMarkScenario.ts";
 import type { TmpDiskSpace } from "./tmpsweep.ts";
 import { formatBytes } from "./tmpsweep.ts";
 import { parseTrending, TRENDING_PAGES } from "./trending.ts";
@@ -209,7 +215,6 @@ import {
 	MERGE_HOLD_MISMATCH_REASON,
 	type TurnOps,
 	UPDATE_HOLD_REASON,
-	walsChanged,
 } from "./turn.ts";
 import type {
 	DependsWhyMap,
@@ -23214,7 +23219,7 @@ describe("web push (R1-1, R2-3)", () => {
 				projects: new Map([[entry.name, entry]]),
 			});
 			// A plain fetch, not m.call: the seam calls publishSoon() on /api/state,
-			// which bumps the version gate and would mask the WAL-fingerprint path
+			// which bumps the version gate and would mask the write-mark path
 			// this test exercises (a production GET runs no publishSoon).
 			const state = async () =>
 				await fetch(new URL("/api/state", m.server.url), {
@@ -23228,10 +23233,10 @@ describe("web push (R1-1, R2-3)", () => {
 			expect(frame1.tasks.some((t) => t.title === "seen by the next get")).toBe(
 				false,
 			);
-			// A raw store write (no publishSoon) moves the server-dir WAL.
+			// A raw store write (no publishSoon) moves the store's write mark.
 			await st.createTask("seen by the next get");
 			// The next GET must rebuild and reflect the write instead of serving
-			// the frame that predates it: the fingerprint reads the real WAL.
+			// the frame that predates it.
 			const res2 = await state();
 			expect(res2.status).toBe(200);
 			const frame2 = (await res2.json()) as { tasks: { title: string }[] };
@@ -23243,6 +23248,53 @@ describe("web push (R1-1, R2-3)", () => {
 			if (saved === undefined) delete process.env.OTTR_SERVER_DATA_DIR;
 			else process.env.OTTR_SERVER_DATA_DIR = saved;
 		}
+	});
+
+	describe("a store write without publishSoon refreshes the board (OTTR-1584)", () => {
+		const pg = readPostgresTestConfig();
+
+		test("SQLite: the next state read and the next tick see the write", async () => {
+			await writeMarkScenario(join(root, "write-mark-sqlite"), "sqlite");
+		}, 60_000);
+
+		test.skipIf(pg === null)(
+			"PostgreSQL: the next state read and the next tick see the write",
+			async () => {
+				const fixture = await createPostgresFixture(pg!);
+				try {
+					// The backend is fixed per process: PostgreSQL runs in its own child.
+					const scenario = new URL(
+						"./test/writeMarkScenario.ts",
+						import.meta.url,
+					).href;
+					const child = spawnStoreChild({
+						script: `import { writeMarkScenario } from ${JSON.stringify(scenario)}; await writeMarkScenario(${JSON.stringify(join(root, "write-mark-pg"))}, "postgres");`,
+						env: {
+							...fixture.subprocessEnv(),
+							OTTR_DATA_DIR: "",
+							OTTR_SERVER_DATA_DIR: "",
+							NODE_ENV: "development",
+						},
+						stdio: ["ignore", "ignore", "pipe"],
+					});
+					try {
+						const [stderr, exitCode] = await Promise.all([
+							new Response(
+								child.child.stderr as ReadableStream<Uint8Array>,
+							).text(),
+							child.exited,
+						]);
+						expect({ exitCode, stderr }).toMatchObject({ exitCode: 0 });
+					} finally {
+						child.killGroup();
+						await Promise.all([child.exited, child.supervisorExited]);
+					}
+				} finally {
+					await fixture.close();
+				}
+			},
+			60_000,
+		);
 	});
 
 	test("push config heals a stored @localhost subject", async () => {
@@ -40837,20 +40889,14 @@ describe("gate-slot view in the state frame (OTTR-1670)", () => {
 			"x-run-token": token,
 		};
 		// The mount runs no tick interval; the test drives the live board's
-		// tick decision after each write — one real WAL fingerprint pass over
-		// the global slot database, and the app publishes only when the pass
-		// reports a change. A quiet pass publishes nothing (no forced refresh).
-		const seen = new Map<string, string>();
+		// tick decision after each write: the app publishes only when the global
+		// store's write mark moved. A quiet pass publishes nothing (no forced
+		// refresh).
+		let seen = m.g.writeMark;
 		const tick = () => {
-			if (
-				walsChanged(
-					[m.g.walPath ?? ""].filter((p) => p !== ""),
-					seen,
-				)
-			)
-				m.app.publishSoon();
+			if (m.g.writeMark !== seen) m.app.publishSoon();
+			seen = m.g.writeMark;
 		};
-		tick(); // the baseline pass: marks the file, publishes nothing
 		const ws = socketState(m.server);
 		try {
 			// The subscribe frame carries no rows yet: the write below must be
