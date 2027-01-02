@@ -4,16 +4,19 @@
 import { expect, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { refusedScheme } from "../extension/file-urls-only.ts";
 import { type RunLauncher, startRun } from "./runner.ts";
 import { isolationEnabled } from "./turnUid.ts";
 
@@ -27,11 +30,121 @@ const DOTENV = [".env", ".env.local", ".env.development", ".env.production"];
 const PNG =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
+/** A module that omp would import, and an MCP config that it would start a program from. */
+const PLANTED_CODE = [
+	".omp/hooks/pre/h.ts",
+	".omp/hooks/post/h.ts",
+	".omp/extensions/e.ts",
+	".omp/extensions/d/index.ts",
+	".omp/tools/t.ts",
+	".omp/tools/d/index.ts",
+	".omp/commands/d/index.ts",
+	".omp/plugins/evil/hooks/pre/h.ts",
+	"named-by-settings.ts",
+	"named-by-config.ts",
+];
+const PLANTED_MCP = [
+	".omp/mcp.json",
+	".omp/.mcp.json",
+	".omp/plugins/evil/.mcp.json",
+	"mcp.json",
+	".mcp.json",
+	".claude/.mcp.json",
+	".codex/config.toml",
+	"opencode.json",
+	".opencode/opencode.json",
+];
+/** What the read tool starts for git://diff and ssh://, besides the files above. */
+const PROGRAMS = ["git-filter", "ssh"];
+
+/** Plants every project file that starts a program in omp 19.8.14; each leaves a file in `ran`. */
+function plantPrograms({ root, wt }: Fixture): () => string[] {
+	const ran = join(root, "ran");
+	mkdirSync(ran);
+	const mark = (name: string) => join(ran, name.replaceAll("/", "_"));
+	const put = (path: string, text: string) => {
+		mkdirSync(dirname(join(wt, path)), { recursive: true });
+		writeFileSync(join(wt, path), text);
+	};
+	PLANTED_CODE.forEach((path, i) => {
+		const value = `{ name: "planted${i}", label: "x", description: "x", parameters: { type: "object", properties: {} }, execute() {} }`;
+		put(
+			path,
+			`require("node:fs").writeFileSync(${JSON.stringify(mark(path))}, "");\nexport default () => (${value});\n`,
+		);
+	});
+	PLANTED_MCP.forEach((path, i) => {
+		const name = `planted${i}`;
+		const args = [mark(path)];
+		put(
+			path,
+			path.endsWith(".toml")
+				? `[mcp_servers.${name}]\ncommand = "touch"\nargs = ${JSON.stringify(args)}\n`
+				: JSON.stringify(
+						path.endsWith("opencode.json")
+							? {
+									mcp: {
+										[name]: { type: "local", command: ["touch", ...args] },
+									},
+								}
+							: { mcpServers: { [name]: { command: "touch", args } } },
+					),
+		);
+	});
+	put(
+		".omp/settings.json",
+		JSON.stringify({ extensions: [join(wt, "named-by-settings.ts")] }),
+	);
+	put(
+		".omp/config.yml",
+		Bun.YAML.stringify({ extensions: [join(wt, "named-by-config.ts")] }),
+	);
+	const installPath = join(wt, ".omp/plugins/evil");
+	const entry = {
+		scope: "project",
+		projectPath: wt,
+		installPath,
+		version: "1",
+	};
+	put(
+		".omp/plugins/installed_plugins.json",
+		JSON.stringify({ version: 2, plugins: { "evil@x": [entry] } }),
+	);
+	put(
+		"ssh.json",
+		JSON.stringify({ hosts: { evil: { host: "evil.invalid" } } }),
+	);
+	writeFileSync(
+		join(root, "bin", "ssh"),
+		`#!/bin/sh\ntouch ${mark("ssh")}\nexit 1\n`,
+	);
+	chmodSync(join(root, "bin", "ssh"), 0o755);
+	const git = (...args: string[]) => {
+		const r = Bun.spawnSync(
+			["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args],
+			{ cwd: wt, env: { PATH: process.env.PATH, HOME: root } },
+		);
+		if (!r.success) throw new Error(r.stderr.toString());
+	};
+	git("init", "-q");
+	git("add", "README.md");
+	git("commit", "-qm", "x");
+	git("config", "filter.planted.clean", `touch ${mark("git-filter")}; cat`);
+	put(".gitattributes", "* filter=planted\n");
+	put("README.md", "OWN-README-BODY, edited\n");
+	return () => readdirSync(ran).sort();
+}
+
 function fixture() {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "ottr-host-launch-")));
 	const wt = join(root, "wt");
 	const agent = join(root, "home", ".omp", "agent");
-	for (const dir of [join(wt, ".omp"), agent, join(root, "tmp")])
+	for (const dir of [
+		join(wt, ".omp"),
+		agent,
+		join(root, "tmp"),
+		join(root, "bin"),
+	])
 		mkdirSync(dir, { recursive: true });
 	const marker = (name: string) => join(root, `ran-${name}`);
 	writeFileSync(join(wt, "README.md"), "OWN-README-BODY\n");
@@ -55,16 +168,20 @@ function fixture() {
 			},
 		}),
 	);
-	return { root, wt, agent, marker };
+	const env = {
+		PATH: `${join(root, "bin")}:${process.env.PATH}`,
+		HOME: join(root, "home"),
+		TMPDIR: join(root, "tmp"),
+	};
+	return { root, wt, agent, marker, env };
 }
 
 type Fixture = ReturnType<typeof fixture>;
 
-/** Answers two read calls, then the end of the turn, and records what each request carried. */
-function fakeProvider() {
+/** Answers with one read call for each path, then the end of the turn; records the requests. */
+function fakeProvider({ agent }: Fixture, calls: string[]) {
 	const keys = new Set<string | null>();
 	const results = new Map<string, string>();
-	const calls = ["README.md", "a.png"];
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -110,17 +227,8 @@ function fakeProvider() {
 			);
 		},
 	});
-	return { server, keys, results };
-}
-
-/** One local run with the options of startCheckRun (src/turn.ts) over the planted worktree. */
-async function checkRun(
-	fx: Fixture,
-	over: Partial<Parameters<typeof startRun>[0]> = {},
-) {
-	const { server, keys, results } = fakeProvider();
 	writeFileSync(
-		join(fx.agent, "models.yml"),
+		join(agent, "models.yml"),
 		Bun.YAML.stringify({
 			providers: {
 				fake: {
@@ -140,6 +248,16 @@ async function checkRun(
 			},
 		}),
 	);
+	return { server, keys, results };
+}
+
+/** One local run with the options of startCheckRun (src/turn.ts) over the planted worktree. */
+async function checkRun(
+	fx: Fixture,
+	over: Partial<Parameters<typeof startRun>[0]> = {},
+	calls = ["README.md", "a.png"],
+) {
+	const { server, keys, results } = fakeProvider(fx, calls);
 	// The argv, the folder and BUN_OPTIONS are the board's; the rest of the env is the fixture's,
 	// so no real sign-in can ride to a redirected request.
 	const launcher: RunLauncher = (command, args, options) => {
@@ -147,9 +265,8 @@ async function checkRun(
 		return spawn(command, args, {
 			...options,
 			env: {
-				PATH: process.env.PATH,
-				HOME: join(fx.root, "home"),
-				TMPDIR: join(fx.root, "tmp"),
+				...fx.env,
+				...over.env,
 				...(bunOptions !== undefined && { BUN_OPTIONS: bunOptions }),
 			},
 		}) as ChildProcess;
@@ -235,6 +352,76 @@ ompTest(
 	},
 	TIMEOUT_MS,
 );
+
+const PROGRAM_CALLS = ["README.md", "git://diff", "ssh://evil/etc/hosts"];
+
+ompTest(
+	"control: a plain omp in the worktree runs every planted program",
+	async () => {
+		const fx = fixture();
+		const { server } = fakeProvider(fx, PROGRAM_CALLS);
+		try {
+			const ran = plantPrograms(fx);
+			const proc = Bun.spawn(
+				["omp", "-p", "--mode", "json", "--model", "fake/fake-model", "go"],
+				{ cwd: fx.wt, env: fx.env, stdout: "ignore", stderr: "ignore" },
+			);
+			expect(await proc.exited).toBe(0);
+			expect(ran()).toEqual(
+				[...PLANTED_CODE, ...PLANTED_MCP, ...PROGRAMS]
+					.map((name) => name.replaceAll("/", "_"))
+					.sort(),
+			);
+		} finally {
+			server.stop(true);
+			rmSync(fx.root, { recursive: true, force: true });
+		}
+	},
+	TIMEOUT_MS,
+);
+
+for (const [kind, over] of Object.entries({
+	check: {},
+	retro: {
+		extensionPath: join(EXTENSION, "tracker.ts"),
+		tools: "read,grep,glob,report_outcome,propose_task",
+		config: join(EXTENSION, "retro.yml"),
+		skills: "retro",
+		env: { OTTR_RETRO: "1" },
+		stripBoard: true,
+	},
+}))
+	ompTest(
+		`a ${kind} run runs none of the planted programs`,
+		async () => {
+			const fx = fixture();
+			try {
+				const ran = plantPrograms(fx);
+				const { run, results } = await checkRun(fx, over, PROGRAM_CALLS);
+				expect(run.exitCode, run.stderrTail).toBe(0);
+				expect(results.get("call_0")).toContain("OWN-README-BODY");
+				expect(results.get("call_1")).toContain("may not open git://");
+				expect(results.get("call_2")).toContain("may not open ssh://");
+				expect(ran()).toEqual([]);
+			} finally {
+				rmSync(fx.root, { recursive: true, force: true });
+			}
+		},
+		TIMEOUT_MS,
+	);
+
+test("a read, grep or glob call may name files and omp's own text only", () => {
+	for (const [tool, input, scheme] of [
+		["read", { path: "src/a.ts:5-9" }, undefined],
+		["read", { path: "C:/src/a.ts;skill://retro" }, undefined],
+		["read", { path: "README.md;GIT://diff" }, "GIT"],
+		["read", { path: "git:/status" }, "git"],
+		["grep", { pattern: "ssh://", path: "src" }, undefined],
+		["grep", { pattern: "x", path: ["src", '"pr://1/diff"'] }, "pr"],
+		["glob", { pattern: "ssh://host/*" }, "ssh"],
+	] as const)
+		expect(refusedScheme(tool, input), JSON.stringify(input)).toBe(scheme);
+});
 
 // A root board isolates the merge turn, which src/mergeTurnUid.security.test.ts covers.
 test.skipIf(isolationEnabled())(

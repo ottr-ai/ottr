@@ -217,6 +217,14 @@ export const NO_FETCH_CONFIG = resolve(
 	"no-fetch.yml",
 );
 
+/** Refuses the read tool's URLs that start a program (OTTR-1798); startLocalRun adds it. */
+const FILE_URLS_EXTENSION = resolve(
+	import.meta.dir,
+	"..",
+	"extension",
+	"file-urls-only.ts",
+);
+
 /** `images` are absolute paths; omp attaches each `@<path>` to the user message of the stdin prompt. */
 export function buildOmpArgs(o: {
 	sessionDir: string;
@@ -2602,6 +2610,9 @@ async function startLocalRun(s: RunStart): Promise<RunHandle> {
 	// and a worker writes o.cwd. Only a merge turn, which runs the branch's own gates,
 	// launches there (docs/specs/merge-turn-uid.md); omp enters it by --cwd otherwise.
 	const neutral = o.localMerge === undefined;
+	// A pinned tool list has no shell, so no project command needs the project's own config.
+	const pinned = neutral && Boolean(o.tools);
+	if (pinned) args.push("--extension", FILE_URLS_EXTENSION);
 	if (neutral) args.push("--cwd", o.cwd);
 	// Every local child gets an explicit env so worker credentials never reach a turn (R3-6/D6).
 	const launch: RunLauncher = o.launcher ?? spawn;
@@ -2695,10 +2706,9 @@ async function startLocalRun(s: RunStart): Promise<RunHandle> {
 	}
 	let child: ChildProcess;
 	try {
-		// omp starts Bun children (the mnemopi embed worker) in the worktree after --cwd. A run
-		// with a pinned tool list has no shell, so no project command needs these files there.
+		// omp starts Bun children (the mnemopi embed worker) in the worktree after --cwd.
 		// Forward slashes: BUN_OPTIONS splits like a shell line.
-		if (neutral && o.tools) {
+		if (pinned) {
 			const bunfig = join(scratch, "bunfig.toml");
 			writeFileSync(bunfig, "");
 			env.BUN_OPTIONS = `"--config=${bunfig.replaceAll("\\", "/")}" --no-env-file`;
