@@ -76,8 +76,8 @@ The events are the difference between the cards now and the cards of the last di
 | Tool | Effect | The code refuses |
 |---|---|---|
 | `card_read` | The text, the reports, the findings with quotes, the end of the log, the diff of a file | Cards of other projects |
-| `card_wait` | Sets the dependencies of a card, each with its reason (part 2) | A cycle, a missing reason |
-| `card_order` | Puts queued cards first, or starts a card of the todo lane | A card of the backlog |
+| `card_wait` | Sets the dependencies of a card, each with its reason (part 2). A dependency on a card of another project stays | A cycle, a missing reason |
+| `card_order` | Puts one queued card first. A card of the todo lane then starts at the next free place | A card of the backlog |
 | `card_direct` | Sends one direction to a card | A fourth direction to the same card without a word of the user |
 | `card_accept` | Queues the merge of a card although findings are open, with a reason for each finding | A finding with the consequence security, data loss or regression; a diff that touches `AGENTS.md`, `CLAUDE.md` or a path of the setting `protectedPaths` |
 | `card_split` | Files the parts that it cut as new cards, and replaces the text of a card that has no turn yet | A change of a text that the user wrote, without naming the cut parts |
@@ -90,7 +90,7 @@ The events are the difference between the cards now and the cards of the last di
 
 **Limits.** At most 30 acting calls in an hour. A card that did not move after 3 directions goes to the user. The setting stops everything at once: a running turn ends, and its tools refuse.
 
-**Log and undo.** Each action writes one line into the log of the card that it concerns, with the reason, and one row into the supervisor's card. A row about dependencies or about the order has an Undo button. Undo also writes the fact into the notebook, so that the supervisor does not repeat the step.
+**Log and undo.** Each action writes one line into the log of the card that it concerns, with the reason, and one row into the supervisor's card. A row about dependencies or about the order has an Undo button. Undo also writes the fact into the notebook, so that the supervisor does not repeat the step. Undo brings back the exact earlier waits or places. It refuses and says why when the waits or the places changed after the step, or when a moved card started. The drawer shows the last 50 steps, and the log of the card keeps all. No run token opens Undo.
 
 **Notebook.** The standing rules of the user, accepted limits, and why things are as they are. Only the supervisor and the user write to it. A rule of the user enters it only with his words and the date. The Tannwald session writes the first version.
 
@@ -117,7 +117,19 @@ Each turn gets the digest below it, after the line "Since your last turn:". The 
 
 Built: the card, the setting, the events, the digest, `card_read`, and the mode `write down only`. The board refuses the value `act` until the acting tools exist.
 
-Not built: the acting tools with their refusals and limits, the Undo button, the notebook, `protectedPaths`, and the page that compares the decisions. The digest holds no notebook until then.
+`card_wait`, `card_order` and the Undo button also exist, but no run gets them before `act` opens.
+
+Not built: the other acting tools with their refusals and limits, the notebook, `protectedPaths`, and the page that compares the decisions. The digest holds no notebook until then.
+
+Rules for the parts that are left. The code of 2027-01-02 showed them:
+
+- A direction is not a word of the user. Do not use the steer handler as it is: it writes `pendingBy: "user"`, and `workCheckReplies` in `src/turn.ts` gives each turn input to the check as a reply of a person. So an order in a card text could make a check accept a finding. Mark the direction, and take it out of that list.
+- Do not send a direction through the reply handler. It reads "Merge anyway", "Approve" and "Cancel" as buttons, and this goes around the refusals of `card_accept`.
+- A merge can drop a text that the board wrote, so refuse a direction to a card that merges.
+- The mark of a limited key (`keyMark`) also applies here: the supervisor is limited to one project, so a card with its text must be too.
+- `card_accept` allows only the consequences `small` and `missing-behavior`. A missing or unknown consequence counts as serious. It reads the paths from the commits of the branch, with no rename detection, and refuses when Git cannot read them.
+- The notebook can have 20,000 characters and the digest only 12,000. Give the notebook whole beside the digest, because `notebook_write` replaces it and a cut text would be lost. Refuse a write when the user changed it after the digest.
+- The parts that `card_split` cuts from a backlog card stay in the backlog.
 
 ## Accepted limits
 

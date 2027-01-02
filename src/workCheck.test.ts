@@ -134,6 +134,7 @@ async function fixture(o: { beta?: boolean } = {}): Promise<{
 		validation: false,
 		sweep: false,
 		supervisor: false,
+		supervisorActs: false,
 		sessionName: null,
 	};
 	const mx: WorkCheckSettle["mx"] = {

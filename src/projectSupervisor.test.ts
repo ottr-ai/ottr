@@ -17,6 +17,7 @@ import { GlobalStore } from "./globalStore.ts";
 import { FREE_MS, WAKE_EVERY_MS } from "./projectSupervisor.ts";
 import { PROJECT_SUPERVISOR_PROMPT } from "./prompts.ts";
 import { RunTokens } from "./runTokens.ts";
+import { queueOrder } from "./scheduler.ts";
 import { ProjectStore } from "./store.ts";
 import {
 	appendLog,
@@ -24,7 +25,7 @@ import {
 	type TurnOps,
 	type TurnProject,
 } from "./turn.ts";
-import type { RunResult, Task } from "./types.ts";
+import type { RunResult, Task, TaskView } from "./types.ts";
 
 type Run = Parameters<TurnOps["startRun"]>[0];
 type Call = (tool: string, params: object) => Promise<string>;
@@ -37,6 +38,7 @@ const RUN_ENV = [
 	"OTTR_PROJECT",
 	"OTTR_TASK_ID",
 	"OTTR_SUPERVISOR",
+	"OTTR_SUPERVISOR_ACTS",
 ];
 
 function git(cwd: string, ...args: string[]): void {
@@ -141,6 +143,7 @@ async function board() {
 		async () => ok;
 	const pending: Promise<unknown>[] = [];
 	let admit = false;
+	let onSchedule = async (): Promise<void> => {};
 	const ops = {
 		extensionPath: "ext.ts",
 		board: link,
@@ -194,7 +197,7 @@ async function board() {
 		finishKept: async () => ({ ok: true }),
 		claimedPids: () => new Set<number>(),
 		// The tests start the turns, so that none of them ends after its test.
-		schedule: () => {},
+		schedule: () => onSchedule(),
 		turnLive: () => true,
 		serverVersion: "test",
 		port: 0,
@@ -249,6 +252,10 @@ async function board() {
 		other: projects.get("other")!.store,
 		runs,
 		runTokens,
+		url: () => link.url,
+		whenScheduled: (f: typeof onSchedule) => {
+			onSchedule = f;
+		},
 		turn,
 		supervisor,
 		post,
@@ -281,6 +288,39 @@ async function board() {
 }
 
 let b: Awaited<ReturnType<typeof board>>;
+
+/** One turn in the mode "act" that runs `f` with the real tools of its run. */
+async function acting(f: (call: Call) => Promise<void>): Promise<void> {
+	await b.store.setSettings({ projectSupervisor: "act" });
+	let failed: unknown;
+	b.plays(async (call) => {
+		await f(call).catch((err) => {
+			failed = err;
+		});
+		return ok;
+	});
+	await b.store.createTask("an event");
+	expect(await b.tick()).toBe(true);
+	if (failed !== undefined) throw failed;
+}
+/** The Undo button of the newest step. */
+async function undo(): Promise<{ status: number; error?: string }> {
+	const { id } = (await b.supervisor())!;
+	const res = await fetch(`${b.url()}/api/projects/game/tasks/${id}`);
+	const view = (await res.json()) as TaskView;
+	const answer = await b.post("/api/projects/game/supervisor/undo", {
+		id: view.supervisor!.actions[0]!.id,
+	});
+	return { status: answer.status, ...((await answer.json()) as object) };
+}
+const waitsOf = async (id: string) => {
+	const { dependsOn, dependsWhy } = (await b.store.getTask(id))!;
+	return { dependsOn, dependsWhy };
+};
+const queueNow = async () =>
+	queueOrder(await b.store.listTasks()).map((t) => t.id);
+const logOf = async (id: string) =>
+	readFileSync(await b.store.logPath(id), "utf8");
 const env = Object.fromEntries(RUN_ENV.map((n) => [n, process.env[n]]));
 beforeEach(async () => {
 	b = await board();
@@ -724,5 +764,201 @@ describe("project supervisor", () => {
 		const digest = prompt.slice(prompt.indexOf("Since your last turn:"));
 		expect(digest.length).toBeLessThanOrEqual(12_000);
 		expect(digest).toMatch(/\(\d+ more\)$/);
+	});
+});
+
+describe("project supervisor in the mode act", () => {
+	test("card_wait sets the waits with their reasons, and Undo brings the exact old ones back", async () => {
+		const [a, c, d] = [
+			await b.store.createTask("a"),
+			await b.store.createTask("c"),
+			await b.store.createTask("d"),
+		];
+		const foreign = await b.other.createTask("foreign");
+		await b.store.updateTask(a.id, {
+			dependsOn: [d.id, foreign.id],
+			dependsWhy: { [foreign.id]: { kind: "order", text: "the user said so" } },
+		});
+		const before = await waitsOf(a.id);
+		const why = { kind: "result", text: "it needs the model" };
+		await acting(async (call) => {
+			expect(b.runs.at(-1)!.tools).toBe(
+				"report_outcome,card_read,card_wait,card_order",
+			);
+			expect(
+				await call("card_wait", {
+					card: a.id,
+					waits: [{ card: c.id, ...why }],
+					reason: "The model\ncomes first.",
+				}),
+			).toBe(`${a.id} waits for ${c.id}.`);
+		});
+		// The wait for a card that the supervisor cannot see stays.
+		expect(await waitsOf(a.id)).toEqual({
+			dependsOn: [c.id, foreign.id],
+			dependsWhy: {
+				[c.id]: why as never,
+				[foreign.id]: { kind: "order", text: "the user said so" },
+			},
+		});
+		const row = `${a.id} waits for ${c.id}: The model comes first.`;
+		expect(await logOf(a.id)).toContain(`+ project supervisor: ${row}\n`);
+		expect(await logOf((await b.supervisor())!.id)).toContain(
+			`= action: ${row}\n`,
+		);
+
+		expect((await undo()).status).toBe(200);
+		expect(await waitsOf(a.id)).toEqual(before);
+		expect(await undo()).toEqual({ status: 409, error: "this step is undone" });
+	});
+
+	test("Undo of waits refuses when the waits changed or the card runs", async () => {
+		const a = await b.store.createTask("a");
+		const c = await b.store.createTask("c");
+		await acting(async (call) => {
+			await call("card_wait", {
+				card: a.id,
+				waits: [{ card: c.id, kind: "order", text: "t" }],
+				reason: "r",
+			});
+		});
+		await b.store.updateTask(a.id, { state: "running" });
+		expect((await undo()).error).toContain("running or preparing");
+		await b.store.updateTask(a.id, {
+			state: "queued",
+			dependsWhy: { [c.id]: { kind: "order", text: "the user's words" } },
+		});
+		const now = await waitsOf(a.id);
+		expect(await undo()).toEqual({
+			status: 409,
+			error: `${a.id} got other waits after this step, so Undo would drop them`,
+		});
+		expect(await waitsOf(a.id)).toEqual(now);
+	});
+
+	test("Undo keeps a wait that the user adds while the step still runs", async () => {
+		const a = await b.store.createTask("a");
+		const c = await b.store.createTask("c");
+		const d = await b.store.createTask("d");
+		await acting(async (call) => {
+			b.whenScheduled(async () => {
+				b.whenScheduled(async () => {});
+				await b.store.updateTask(a.id, { dependsOn: [c.id, d.id] });
+			});
+			await call("card_wait", {
+				card: a.id,
+				waits: [{ card: c.id, kind: "order", text: "t" }],
+				reason: "r",
+			});
+		});
+		expect((await undo()).status).toBe(409);
+		expect((await waitsOf(a.id)).dependsOn).toEqual([c.id, d.id]);
+	});
+
+	test("card_wait refuses a cycle, a missing reason, and cards it must not name", async () => {
+		const a = await b.store.createTask("a");
+		const c = await b.store.createTask("c");
+		await b.store.updateTask(c.id, { dependsOn: [a.id] });
+		const foreign = await b.other.createTask("foreign");
+		const before = await waitsOf(a.id);
+		await acting(async (call) => {
+			const own = (await b.supervisor())!.id;
+			const on = (card: string, more: object = { kind: "order", text: "t" }) =>
+				call("card_wait", {
+					card: a.id,
+					waits: [{ card, ...more }],
+					reason: "r",
+				});
+			expect(await on(c.id)).toContain("would form a cycle");
+			expect(await on(c.id, {})).toContain("HTTP 400 - dependsWhy");
+			expect(await on(c.id, { kind: "file", text: " " })).toContain("HTTP 400");
+			expect(await on(foreign.id)).toContain("HTTP 404 - no card with this id");
+			// Its own card never ends, so a wait for it would never end.
+			expect(await on(own)).toContain("HTTP 403");
+			expect(
+				await call("card_wait", { card: a.id, waits: [], reason: " " }),
+			).toContain("HTTP 400 - reason must be");
+			expect(
+				await call("card_wait", { card: own, waits: [], reason: "r" }),
+			).toContain("HTTP 403");
+		});
+		expect(await waitsOf(a.id)).toEqual(before);
+	});
+
+	test("card_order puts a card first, and Undo gives it its old place", async () => {
+		const ids: string[] = [];
+		for (const name of ["a", "c", "d"])
+			ids.push((await b.store.createTask(name)).id);
+		// Equal places force a move that renumbers the whole queue.
+		for (const id of ids) await b.store.updateTask(id, { queuedAt: 1000 });
+		const first = async (card: string) =>
+			await acting(async (call) => {
+				expect(await call("card_order", { card, reason: "r" })).toBe(
+					`${card} is first in the queue.`,
+				);
+			});
+		await first(ids[2]!);
+		const before = await queueNow();
+		expect(before.slice(0, 3)).toEqual([ids[2]!, ids[0]!, ids[1]!]);
+		await first(ids[1]!);
+		expect((await queueNow())[0]).toBe(ids[1]!);
+		expect((await undo()).status).toBe(200);
+		expect((await queueNow()).slice(0, 3)).toEqual(before.slice(0, 3));
+
+		await first(ids[1]!);
+		await b.store.updateTask(ids[1]!, { state: "running" });
+		const now = await queueNow();
+		expect(await undo()).toEqual({
+			status: 409,
+			error: `${ids[1]} started or got another place after this step`,
+		});
+		expect(await queueNow()).toEqual(now);
+	});
+
+	test("card_order refuses a card of the backlog, also while its grill is queued", async () => {
+		const idea = await b.store.createTask("idea");
+		const done = await b.store.createTask("done");
+		await b.store.updateTask(done.id, { stage: "done", state: "idle" });
+		for (const state of ["idle", "queued"] as const) {
+			await b.store.updateTask(idea.id, { stage: "backlog", state });
+			const before = await b.store.getTask(idea.id);
+			await acting(async (call) => {
+				expect(
+					await call("card_order", { card: idea.id, reason: "r" }),
+				).toContain("HTTP 403 - only the user starts a card of the backlog");
+				expect(
+					await call("card_order", { card: done.id, reason: "r" }),
+				).toContain("HTTP 409 - the card is not queued");
+			});
+			expect(await b.store.getTask(idea.id)).toEqual(before);
+		}
+	});
+
+	test("write down only has no acting tool, and its token cannot act or undo", async () => {
+		await b.mode({ projectSupervisor: "write" });
+		const a = await b.store.createTask("a");
+		const answers: unknown[] = [];
+		b.plays(async () => {
+			const run = b.runs.at(-1)!;
+			expect(run.tools).toBe("report_outcome,card_read,write_decision");
+			const token = run.board!.runToken!;
+			for (const [path, body] of [
+				["supervisor", { tool: "card_order", card: a.id, reason: "r" }],
+				["supervisor/undo", { id: 1 }],
+			] as const) {
+				const res = await b.post(`/api/projects/game/${path}`, body, {
+					host: "ottr:4747",
+					"x-board-token": token,
+					"x-run-token": token,
+				});
+				answers.push([res.status, await res.json()]);
+			}
+			return ok;
+		});
+		await b.tick();
+		expect(answers).toEqual([
+			[409, { error: "the supervisor only writes its decisions down" }],
+			[403, { error: "the supervisor has only its own tools" }],
+		]);
 	});
 });

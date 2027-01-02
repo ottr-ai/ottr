@@ -3,6 +3,7 @@
 import { countsForHealth } from "./projectHealth.ts";
 import { PROJECT_SUPERVISOR_PROMPT } from "./prompts.ts";
 import type { ProjectStore } from "./store.ts";
+import type { ActionRow } from "./supervisorActions.ts";
 import type {
 	ListedTask,
 	Next,
@@ -36,16 +37,18 @@ interface Seen {
 	freeSince: number | null;
 }
 
-interface State {
+export interface SupervisorState {
 	/** The digest of the last turn that ended well; null before the first one. */
 	seen: Seen | null;
 	/** The digest of the turn that runs now. */
 	sent: Seen | null;
 	wokeAt: number;
 	freeSince: number | null;
+	/** The last steps in the mode "act" (src/supervisorActions.ts), oldest first. */
+	actions?: ActionRow[];
 }
 
-interface SupervisedProject {
+export interface SupervisedProject {
 	name: string;
 	store: ProjectStore;
 	gitless?: boolean;
@@ -64,9 +67,9 @@ export interface ProjectSupervisorDeps<E extends SupervisedProject> {
 	now(): number;
 }
 
-async function load(store: ProjectStore): Promise<State> {
+export async function loadState(store: ProjectStore): Promise<SupervisorState> {
 	return (
-		((await store.supervisorState()) as State | null) ?? {
+		((await store.supervisorState()) as SupervisorState | null) ?? {
 			seen: null,
 			sent: null,
 			wokeAt: 0,
@@ -76,12 +79,12 @@ async function load(store: ProjectStore): Promise<State> {
 }
 
 /** Changes the stored state in one step, so that a tick and a turn lose no write. */
-async function patchState(
+export async function patchState(
 	store: ProjectStore,
-	patch: (s: State) => Partial<State>,
+	patch: (s: SupervisorState) => Partial<SupervisorState>,
 ): Promise<void> {
 	await store.transaction(async () => {
-		const s = await load(store);
+		const s = await loadState(store);
 		await store.setSupervisorState({ ...s, ...patch(s) });
 	});
 }
@@ -134,6 +137,12 @@ export function supervisorEnd(run: RunResult, next: Next, steered: boolean) {
 export function supervisorReply(text: string, by: Task["pendingBy"]): string {
 	if (text === ".") return "";
 	return by === "user" ? `The user wrote:\n${text}` : text;
+}
+
+/** The reason of a step on one line, so that it writes no second row; null = not valid. */
+export function reasonLine(v: unknown): string | null {
+	const why = typeof v === "string" ? v.replace(/\s+/g, " ").trim() : "";
+	return why === "" || why.length > 500 ? null : why;
 }
 
 /** One line of text from a card: quoted, so that it cannot look like a line of the board. */
@@ -313,7 +322,7 @@ export function createProjectSupervisor<E extends SupervisedProject>(
 		now: Seen;
 		events: string[];
 		health: ProjectHealth | null;
-		state: State;
+		state: SupervisorState;
 	}> {
 		const at = deps.now();
 		const main = await deps.mainSha(e);
@@ -326,7 +335,7 @@ export function createProjectSupervisor<E extends SupervisedProject>(
 			health.canStart.length === 0 &&
 			tasks.filter((t) => countsForHealth(t) && isRunning(t)).length <
 				(health.atOnce ?? Infinity);
-		const state = await load(e.store);
+		const state = await loadState(e.store);
 		const freeSince = free ? (state.freeSince ?? at) : null;
 		const told =
 			freeSince !== null && at - freeSince >= FREE_MS ? freeSince : null;

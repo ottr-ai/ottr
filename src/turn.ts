@@ -2346,6 +2346,8 @@ type TurnIdentityFlags = {
 	sweep: boolean;
 	/** The project supervisor's card: `scout` is true too, for the same read-only run. */
 	supervisor: boolean;
+	/** Its project is in the mode "act", so the run gets the acting tools. */
+	supervisorActs: boolean;
 };
 
 /** The flags plus the session name resolveTurnIdentity fixed before the run. */
@@ -7126,6 +7128,9 @@ export function createTurnLoop(
 			// board's GitHub token, also on a local run.
 			scout: task.kind === "trending" || task.kind === "supervisor",
 			supervisor: task.kind === "supervisor",
+			supervisorActs:
+				task.kind === "supervisor" &&
+				(await store.getSettings()).projectSupervisor === "act",
 			// OTTR-1047: the batch validation run of a done review's "Needs validation" leads.
 			// Not a review: no review hold, no review check, no reviewBlocked delay; isWorkCard
 			// excludes it, so no work check runs either.
@@ -10196,7 +10201,11 @@ export function createTurnLoop(
 		// nothing files at record time, and the run carries no GitHub token (the
 		// scout's strip below).
 		if (idn.sweep) return { OTTR_SWEEP: "1" };
-		if (idn.supervisor) return { OTTR_SUPERVISOR: "1" };
+		if (idn.supervisor)
+			return {
+				OTTR_SUPERVISOR: "1",
+				...(idn.supervisorActs && { OTTR_SUPERVISOR_ACTS: "1" }),
+			};
 		if (idn.scout) return { OTTR_TRENDING: "1" };
 		return {};
 	}
@@ -10229,7 +10238,9 @@ export function createTurnLoop(
 		// No file tool: the folder of the project can hold a planted instruction or a secret.
 		if (idn.supervisor)
 			return {
-				tools: "report_outcome,card_read,write_decision",
+				tools: idn.supervisorActs
+					? "report_outcome,card_read,card_wait,card_order"
+					: "report_outcome,card_read,write_decision",
 				config: join(dirname(ops.extensionPath), "retro.yml"),
 			};
 		if (idn.scout)

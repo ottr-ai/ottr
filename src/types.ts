@@ -1736,6 +1736,20 @@ export interface TaskView extends Omit<Task, "diffText"> {
 	/** Set only for kind "sweep" (OTTR-1259): the run's per-card verdict rows and the
 	 * pinned cards the run does not cover (the chain's remainder). */
 	sweep?: SweepView;
+	/** Set only for kind "supervisor": what it did (docs/specs/project-supervisor.md). */
+	supervisor?: SupervisorView;
+}
+
+export interface SupervisorView {
+	/** Its last steps, newest first. */
+	actions: {
+		id: number;
+		at: number;
+		text: string;
+		/** True when the Undo button shows. */
+		undo: boolean;
+		undone: boolean;
+	}[];
 }
 
 /** One verdict row of an inbox sweep run (OTTR-1259): one pinned research card the run

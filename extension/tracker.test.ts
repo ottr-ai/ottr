@@ -166,6 +166,7 @@ const envKeys = [
 	"OTTR_SWEEP",
 	"OTTR_TRENDING",
 	"OTTR_SUPERVISOR",
+	"OTTR_SUPERVISOR_ACTS",
 	"OTTR_MODELS",
 	"OTTR_VM_RUNNER_URL",
 	"OTTR_CARD_ENV_NOTE",
@@ -1395,6 +1396,16 @@ describe("supervisor tools", () => {
 			expect(tools[name]?.approval).toBe("read");
 			expect(tools[name]?.loadMode).toBe("essential");
 		}
+	});
+
+	test("an acting run has the steps and no write_decision", () => {
+		setEnv({ ...supervisorEnv, OTTR_SUPERVISOR_ACTS: "1" });
+		expect(Object.keys(fakePi()).sort()).toEqual([
+			"card_order",
+			"card_read",
+			"card_wait",
+			"report_outcome",
+		]);
 	});
 
 	test("each call posts its fields with both tokens and shows the board's text", async () => {

@@ -1546,7 +1546,13 @@ function lastStopIsFailedModelCall(event: unknown): boolean {
 // omp gives a run every tool that its extension registers, also one that --tools does not
 // name. The project supervisor reads texts that can try to steer it, so the extension
 // registers only its own tools (docs/specs/project-supervisor.md, part 3).
-const SUPERVISOR_TOOLS = ["report_outcome", "card_read", "write_decision"];
+const SUPERVISOR_TOOLS = [
+	"report_outcome",
+	"card_read",
+	"write_decision",
+	"card_wait",
+	"card_order",
+];
 
 function supervisorPi(host: Pi): Pi {
 	return {
@@ -2194,37 +2200,104 @@ export default function (host: Pi) {
 				return textResult(await supervisorCall("card_read", { card, file }));
 			},
 		});
-		pi.registerTool({
-			name: "write_decision",
-			label: "Write decision",
-			description:
-				"Write one decision with its reason into the supervisor's log. It changes no card.",
-			parameters: z.object({
-				card: z.string().describe("The id of the card the decision is about"),
-				action: z
-					.enum(["wait", "order", "direct", "accept", "split", "ask"])
-					.describe("The decision"),
-				reason: z
-					.string()
-					.describe(
-						"One sentence, 1-500 characters, in words the user understands; name the other card or the finding it is about",
-					),
-			}),
-			loadMode: "essential",
-			approval: "read",
-			async execute(
-				_toolCallId: string,
+		// An acting run gets its steps, and only such a run: each name here is also in the
+		// run's tool list (src/turn.ts turnRunTools).
+		const step = (
+			name: string,
+			label: string,
+			description: string,
+			fields: Record<string, unknown>,
+		) =>
+			pi.registerTool({
+				name,
+				label,
+				description,
+				parameters: z.object({
+					...fields,
+					reason: z
+						.string()
+						.describe(
+							"Why, in one sentence of 1-500 characters that the user understands",
+						),
+				}),
+				loadMode: "essential",
+				approval: "read",
+				async execute(_toolCallId: string, params: Record<string, unknown>) {
+					return textResult(await supervisorCall(name, params));
+				},
+			});
+		if (process.env.OTTR_SUPERVISOR_ACTS === "1") {
+			const card = z.string().describe("The card id");
+			step(
+				"card_wait",
+				"Set waits",
+				"Set the cards that one card waits for. The list replaces the old one: " +
+					"name each card that it must still wait for. An empty list ends all waits.",
 				{
 					card,
-					action,
-					reason,
-				}: { card?: unknown; action?: unknown; reason?: unknown },
-			) {
-				return textResult(
-					await supervisorCall("write_decision", { card, action, reason }),
-				);
-			},
-		});
+					waits: z
+						.array(
+							z.object({
+								card: z.string().describe("The id of the card it waits for"),
+								kind: z
+									.enum(["result", "file", "structure", "order"])
+									.describe(
+										"result: it needs what the other card makes; " +
+											"file: both change a file that Git cannot merge; " +
+											"structure: the other card gives the same code a new structure; " +
+											"order: the user wants this order",
+									),
+								text: z
+									.string()
+									.describe(
+										"Why it waits, in one sentence of 1-200 characters",
+									),
+							}),
+						)
+						.describe("All cards that it waits for"),
+				},
+			);
+			step(
+				"card_order",
+				"Put first",
+				"Put one queued card first in the queue. " +
+					"It starts at the next free place when it waits for no other card. " +
+					"A card of the backlog is refused: only the user starts it.",
+				{ card },
+			);
+		} else {
+			pi.registerTool({
+				name: "write_decision",
+				label: "Write decision",
+				description:
+					"Write one decision with its reason into the supervisor's log. It changes no card.",
+				parameters: z.object({
+					card: z.string().describe("The id of the card the decision is about"),
+					action: z
+						.enum(["wait", "order", "direct", "accept", "split", "ask"])
+						.describe("The decision"),
+					reason: z
+						.string()
+						.describe(
+							"One sentence, 1-500 characters, in words the user understands; name the other card or the finding it is about",
+						),
+				}),
+				loadMode: "essential",
+				approval: "read",
+				async execute(
+					_toolCallId: string,
+					{
+						card,
+						action,
+						reason,
+					}: { card?: unknown; action?: unknown; reason?: unknown },
+				) {
+					return textResult(
+						await supervisorCall("write_decision", { card, action, reason }),
+					);
+				},
+			});
+		}
 	}
 
 	// The audit's one way to execute target code (docs/specs/microvm-validation-mode.md,

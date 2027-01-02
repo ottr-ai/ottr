@@ -12962,6 +12962,51 @@ function DrawerSweep(p: {
 	);
 }
 
+/** The supervisor's last steps, each with its reason. A step about waits or about the order
+ * has Undo (docs/specs/project-supervisor.md, "Log and undo"). */
+function DrawerSupervisor(p: {
+	task: TaskView;
+	act: Act;
+	setDetail: React.Dispatch<React.SetStateAction<TaskView | null>>;
+}) {
+	const { task, act, setDetail } = p;
+	const [error, setError] = useState<string | null>(null);
+	const { supervisor } = task;
+	if (supervisor === undefined || supervisor.actions.length === 0) return null;
+	const base = `/api/projects/${encodeURIComponent(task.project)}`;
+	const undo = (id: number) =>
+		act(async () => {
+			setError(null);
+			await post(`${base}/supervisor/undo`, { id });
+			setDetail(await readDetail(`${base}/tasks/${task.id}`));
+		}, setError);
+	return (
+		<DrawerSec id="drawer-supervisor" label="Steps of the supervisor">
+			<ul className="sweep-rows supervisor-steps">
+				{supervisor.actions.map((a) => (
+					<li key={a.id} className="sweep-row">
+						<div>
+							<time dateTime={new Date(a.at).toISOString()}>{stamp(a.at)}</time>
+							<p className={a.undone ? "undone" : undefined}>{a.text}</p>
+						</div>
+						{a.undone && <span className="sweep-applied-tag">Undone</span>}
+						{a.undo && (
+							<BusyButton ariaLabel={`Undo: ${a.text}`} run={() => undo(a.id)}>
+								Undo
+							</BusyButton>
+						)}
+					</li>
+				))}
+			</ul>
+			{error !== null && (
+				<p className="sweep-error" role="alert">
+					Undo is not possible: {error}.
+				</p>
+			)}
+		</DrawerSec>
+	);
+}
+
 /** Drawer WorkCheck section: extracted verbatim from the drawer body. */
 function DrawerWorkCheck(p: {
 	task: TaskView;
@@ -17360,6 +17405,12 @@ export function Drawer({
 						setDetail={setDetail}
 						project={project}
 						onOpenTask={onOpenTask}
+					/>
+					<DrawerSupervisor
+						key={`supervisor ${task.id}`}
+						task={task}
+						act={act}
+						setDetail={setDetail}
 					/>
 					<DrawerWorkCheck task={task} catalog={catalog} />
 					<DrawerMergeModal

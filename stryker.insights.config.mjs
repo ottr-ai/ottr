@@ -25,6 +25,7 @@ export default {
     "src/perf*.ts",
     "src/projectHealth.ts",
     "src/projectSupervisor.ts",
+    "src/supervisorActions.ts",
     "src/stryker.ts",
     "!**/*.test.ts",
   ],

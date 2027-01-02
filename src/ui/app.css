@@ -8805,6 +8805,26 @@ button.log-mode[aria-pressed="true"] {
 	padding-top: 2px;
 	border-top: 0;
 }
+.supervisor-steps .sweep-row {
+	display: flex;
+	align-items: start;
+	gap: 8px;
+}
+.supervisor-steps .sweep-row > div {
+	flex: 1;
+	min-width: 0;
+}
+.supervisor-steps time {
+	font-size: 12px;
+	color: var(--dim);
+}
+.supervisor-steps p {
+	margin: 2px 0 0;
+	overflow-wrap: anywhere;
+}
+.supervisor-steps .undone {
+	color: var(--dim);
+}
 .sweep-row-head {
 	display: flex;
 	align-items: center;

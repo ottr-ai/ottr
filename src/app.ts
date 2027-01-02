@@ -322,6 +322,7 @@ import { mergeProjectOrder, rankInOrder } from "./projectOrder.ts";
 import {
 	cardText,
 	createProjectSupervisor,
+	reasonLine,
 	SUPERVISOR_STEPS,
 } from "./projectSupervisor.ts";
 import { PROJECT_TREE_COMMIT_HEADER, projectTreeRef } from "./projectTree.ts";
@@ -491,6 +492,10 @@ import {
 	type TaskPatch,
 } from "./store.ts";
 import { prFeedbackReason } from "./supervisor.ts";
+import {
+	createSupervisorActions,
+	supervisorView,
+} from "./supervisorActions.ts";
 import {
 	assertFlatGateHome,
 	parseSyncGateChoice,
@@ -8396,6 +8401,9 @@ export async function createApp(deps: AppDeps) {
 					}
 				: {}),
 			...(t.kind === "sweep" ? { sweep: await sweepView(e, t) } : {}),
+			...(t.kind === "supervisor"
+				? { supervisor: await supervisorView(e.store) }
+				: {}),
 		};
 	}
 
@@ -13185,6 +13193,12 @@ export async function createApp(deps: AppDeps) {
 		now,
 	});
 
+	const supervisorActions = createSupervisorActions<Entry>({
+		act: (action, e, id, body) => keyAction(e, id, body, keyHandlers[action]),
+		schedule: () => deps.schedule(),
+		now,
+	});
+
 	/** The API for limited keys (docs/specs/api-keys.md); everything of it is in apiV1.ts. */
 	const apiV1 = createApiV1({
 		keys,
@@ -17130,6 +17144,8 @@ export async function createApp(deps: AppDeps) {
 		)
 			return json({ error: "the project supervisor is off" }, 409);
 		const { tool, card: id, file, action, reason } = r.body;
+		if (supervisorActions.has(tool))
+			return await supervisorActions.run(e, own.id, tool, r.body);
 		const card = typeof id === "string" ? await e.store.getTask(id) : null;
 		if (card === null)
 			return json({ error: "no card with this id in this project" }, 404);
@@ -17152,10 +17168,8 @@ export async function createApp(deps: AppDeps) {
 				{ error: `action must be one of ${SUPERVISOR_STEPS.join(", ")}` },
 				400,
 			);
-		// One row for one decision: a line break must not write a second one.
-		const why =
-			typeof reason === "string" ? reason.replace(/\s+/g, " ").trim() : "";
-		if (why === "" || why.length > 500)
+		const why = reasonLine(reason);
+		if (why === null)
 			return json({ error: "reason must be a text of 1-500 characters" }, 400);
 		await appendLog(
 			e.store,
@@ -17163,6 +17177,21 @@ export async function createApp(deps: AppDeps) {
 			`= decision (written down only): ${step} ${card.id}: ${why}`,
 		);
 		return json({ text: "Written down. No card changed." });
+	}
+
+	/** The Undo button of one step. Only the browser reaches it: no run token opens it. */
+	async function handlePOSTProjectsSupervisorUndoByProject(
+		req: BunRequest<"/api/projects/:project/supervisor/undo">,
+	): Promise<Response> {
+		const r = await readJson(req);
+		if ("error" in r) return r.error;
+		const e = deps.projects.get(req.params.project);
+		const own = (await e?.store.listTasks())?.find(
+			(t) => t.kind === "supervisor" && t.cancelledAt === null,
+		);
+		if (e === undefined || own === undefined)
+			return json({ error: "no project supervisor" }, 404);
+		return await supervisorActions.undo(e, own.id, r.body.id);
 	}
 
 	// The sandbox_run tool's board leg (docs/specs/microvm-validation-mode.md, "Board
@@ -20294,6 +20323,13 @@ export async function createApp(deps: AppDeps) {
 					req,
 					async () => await handlePOSTProjectsSupervisorByProject(req),
 					{ costly: true },
+				),
+		},
+		"/api/projects/:project/supervisor/undo": {
+			POST: async (req) =>
+				await api(
+					req,
+					async () => await handlePOSTProjectsSupervisorUndoByProject(req),
 				),
 		},
 		// The sandbox_run tool's board leg (docs/specs/microvm-validation-mode.md, "Board endpoint and
