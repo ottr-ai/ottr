@@ -833,6 +833,19 @@ function ownTreeFd(fd: number, ids: TurnIdentity): void {
 	chownTreeFd(fd, ids);
 	chmodSync(`/proc/self/fd/${fd}`, 0o700);
 }
+
+/** One existing dir becomes the uid's, without a walk of its entries. The uid can own the
+ * parent, so a link in the place of the dir is refused. */
+export function ownDir(dir: string, ids: TurnIdentity): void {
+	const fd = openPinnedDir(dir);
+	try {
+		chownSync(`/proc/self/fd/${fd}`, ids.uid, ids.gid);
+		chmodSync(`/proc/self/fd/${fd}`, 0o700);
+	} finally {
+		closeSync(fd);
+	}
+}
+
 /**
  * One run's ownership handover, in the order the /run handler uses it: first
  * the per-run close hands the project's state dirs under `roots` to the

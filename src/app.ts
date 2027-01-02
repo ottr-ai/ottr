@@ -1303,15 +1303,11 @@ export function ompSessionStores(
 			dir: e.store.sessionsDir,
 			folder: mirrorFolderName(name),
 		});
-		// Check-run sessions live under the server-only dir (OTTR-985); they keep counting
-		// toward the usage card as their own store. Skipped when it is the sessions dir
-		// itself (OTTR_SERVER_DATA_DIR unset) — one dir must not feed two stores.
-		if (resolve(e.store.checkSessionsDir) !== resolve(e.store.sessionsDir))
-			stores.push({
-				name: `${name} checks`,
-				dir: e.store.checkSessionsDir,
-				folder: mirrorFolderName(`${name} checks`),
-			});
+		stores.push({
+			name: `${name} checks`,
+			dir: e.store.checkSessionsDir,
+			folder: mirrorFolderName(`${name} checks`),
+		});
 	}
 	return stores;
 }

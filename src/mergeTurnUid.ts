@@ -28,6 +28,7 @@ import { formatBytes, runMarkerPath, touchRunMarker } from "./tmpsweep.ts";
 import {
 	ensureProjectIdentity,
 	isolationEnabled,
+	ownDir,
 	type ProvisionPaths,
 	prepareLocalRunOwnership,
 	prepareTurnHome,
@@ -36,9 +37,12 @@ import {
 	turnHomesRoot,
 } from "./turnUid.ts";
 
-/** Only the merge dispatcher requests a local project identity. */
+/** The merge dispatcher, the checks and the retro request a local project identity. */
 export interface LocalMergeIdentity {
 	workspaceRoot: string;
+	/** A check or a retro (docs/specs/read-guard.md): it reads the worktree that earlier turns
+	 *  of the project own and builds nothing, so it gets the home and the scratch alone. */
+	readOnly?: true;
 	/** The card's model selector when one is set: the merge home's model preflight
 	 *  (OTTR-1470) refuses a selector the prepared home cannot resolve, before the
 	 *  run spawns. */
@@ -279,6 +283,18 @@ export async function prepareLocalMerge(
 	let scratch: string | null = null;
 	let pinnedPath: string | null = null;
 	let heartbeat: NodeJS.Timeout | undefined;
+	const keepAlive = (
+		scratch: string,
+		runtimeDir: string,
+	): PreparedLocalMerge => {
+		const refresh = (): void => {
+			for (const path of [scratch, runtimeDir]) touchRunMarker(path);
+		};
+		refresh();
+		heartbeat = setInterval(refresh, 60_000);
+		heartbeat.unref();
+		return { ids, env, runtimeDir, scratch, release };
+	};
 	const release = (): void => {
 		clearInterval(heartbeat);
 		if (pinnedPath !== null) {
@@ -309,30 +325,37 @@ export async function prepareLocalMerge(
 		}
 	};
 	try {
-		await prepareLocalRunOwnership(
-			sessionDir,
-			request.workspaceRoot,
-			cwd,
-			ids,
-			project,
-		);
-		env.GIT_CONFIG_SYSTEM = "/etc/gitconfig";
-		env.XDG_CONFIG_HOME = join(sourceHome, ".config");
-		if (env.GIT_CONFIG_GLOBAL !== undefined)
-			trustedMergeSource(
-				env.GIT_CONFIG_GLOBAL === "/etc/ottr/gitconfig"
-					? "/etc/ottr"
-					: boardHome,
-				env.GIT_CONFIG_GLOBAL,
+		if (request.readOnly) {
+			ownDir(sessionDir, ids);
+			env.GIT_CONFIG_GLOBAL = undefined;
+		} else {
+			await prepareLocalRunOwnership(
+				sessionDir,
+				request.workspaceRoot,
+				cwd,
+				ids,
+				project,
 			);
-		await captureGitIdentity(cwd, env);
+			env.GIT_CONFIG_SYSTEM = "/etc/gitconfig";
+			env.XDG_CONFIG_HOME = join(sourceHome, ".config");
+			if (env.GIT_CONFIG_GLOBAL !== undefined)
+				trustedMergeSource(
+					env.GIT_CONFIG_GLOBAL === "/etc/ottr/gitconfig"
+						? "/etc/ottr"
+						: boardHome,
+					env.GIT_CONFIG_GLOBAL,
+				);
+			await captureGitIdentity(cwd, env);
+		}
 		ensureProjectIdentity(project, ids, turnHome, request.provisionPaths);
-		const cache = prepareTurnCache(homesRoot, project, ids);
-		if (cache === null)
-			throw new Error(
-				`merge turn cache preparation failed: ${join(homesRoot, project, "cache")}`,
-			);
-		Object.assign(env, cache.cacheEnv);
+		if (!request.readOnly) {
+			const cache = prepareTurnCache(homesRoot, project, ids);
+			if (cache === null)
+				throw new Error(
+					`merge turn cache preparation failed: ${join(homesRoot, project, "cache")}`,
+				);
+			Object.assign(env, cache.cacheEnv);
+		}
 		// Workers mount the turn-home roots. Private board state must stay server-local.
 		scratch = mkdtempSync("/tmp/ottr-merge-state-");
 		env.TMPDIR = scratch;
@@ -349,23 +372,25 @@ export async function prepareLocalMerge(
 			ids,
 			env,
 		);
-		// OTTR-1528 (docs/specs/cache-seeds.md): board seeds fill the fresh
-		// xdg-cache before any child runs, so the merge skips registry fetches.
-		// The copy must run before the scratch hand-over below: root's
-		// path-based chown and chmod are link-safe only while the uid cannot
-		// enter the root-owned 0700 scratch.
-		const seedRoot = cacheSeedRoot(boardHome);
-		const seeded = seedMergeCache(
-			seedRoot,
-			project,
-			env.XDG_CACHE_HOME as string,
-			ids,
-		);
-		if (seeded.files > 0)
-			console.log(
-				`cache seeds: ${project}: ${seeded.files} files (${formatBytes(seeded.bytes)}) from ${seedRoot}`,
+		if (!request.readOnly) {
+			// OTTR-1528 (docs/specs/cache-seeds.md): board seeds fill the fresh
+			// xdg-cache before any child runs, so the merge skips registry fetches.
+			// The copy must run before the scratch hand-over below: root's
+			// path-based chown and chmod are link-safe only while the uid cannot
+			// enter the root-owned 0700 scratch.
+			const seedRoot = cacheSeedRoot(boardHome);
+			const seeded = seedMergeCache(
+				seedRoot,
+				project,
+				env.XDG_CACHE_HOME as string,
+				ids,
 			);
-		seedGradleReadOnlyCache(seedRoot, project, runtimeDir, env);
+			if (seeded.files > 0)
+				console.log(
+					`cache seeds: ${project}: ${seeded.files} files (${formatBytes(seeded.bytes)}) from ${seedRoot}`,
+				);
+			seedGradleReadOnlyCache(seedRoot, project, runtimeDir, env);
+		}
 		// OTTR-1509: hand the merge state to the turn uid before the model
 		// preflight. The probe runs omp as the uid, and every state database it
 		// opens sits behind this directory (the home's .omp/agent/agent.db link
@@ -391,6 +416,7 @@ export async function prepareLocalMerge(
 			}
 			await assertMergeHomeModel(env, ids, request.model.trim());
 		}
+		if (request.readOnly) return keepAlive(scratch, runtimeDir);
 		// Mirror wiring runs only after prepareMergeHome: it replaces HOME and
 		// points GRADLE_USER_HOME at the runtime merge home, and that effective
 		// HOME is the only place the merge turn's Gradle and Maven read
@@ -441,14 +467,7 @@ export async function prepareLocalMerge(
 			// directly and never follows the link.
 			gradleHome: mergeGradleHome(join(scratch, "omp-state")),
 		});
-		const livePaths = [scratch, runtimeDir];
-		const refresh = (): void => {
-			for (const path of livePaths) touchRunMarker(path);
-		};
-		refresh();
-		heartbeat = setInterval(refresh, 60_000);
-		heartbeat.unref();
-		return { ids, env, runtimeDir, scratch, release };
+		return keepAlive(scratch, runtimeDir);
 	} catch (error) {
 		release();
 		throw error;

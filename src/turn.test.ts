@@ -16,11 +16,13 @@ import {
 	execSync,
 	type SpawnOptions,
 	type SpawnSyncOptionsWithStringEncoding,
+	spawn,
 	spawnSync,
 } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
 	chmodSync,
+	copyFileSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -37,7 +39,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { PassThrough } from "node:stream";
 import { deflateSync } from "node:zlib";
 import createTracker from "../extension/tracker.ts";
@@ -48,6 +50,7 @@ import {
 	endRenewedWaits,
 	releaseUsageHolds,
 } from "./app.ts";
+import { closeStateDirs } from "./closedState.ts";
 import {
 	CODE_SCAN_ALERTS_FILE,
 	CODE_SCAN_FALLBACK_MARKER,
@@ -61,6 +64,8 @@ import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { GlobalStore } from "./globalStore.ts";
 import { SWEEP_DRAFT_SEP, sweepResult } from "./inboxSweep.ts";
 import { newSweepState, writeSweepSeen } from "./inboxSweepState.ts";
+import { type LlmGateway, startRunWithBroker } from "./llmGateway.ts";
+import { mergeTurnIsolationEnabled } from "./mergeTurnUid.ts";
 import {
 	MUTATION_CACHE_SNAPSHOT_DIR,
 	MUTATION_CACHE_SNAPSHOT_MAX_BYTES,
@@ -162,6 +167,7 @@ import { createSupervisor } from "./supervisor.ts";
 import { leadOutcomeCases } from "./test/leadOutcomeCases.ts";
 import fc from "./test/properties.ts";
 import { holdsSmallFindingsOf } from "./test/smallFindings.ts";
+import { uidFixtureDir } from "./test/uidFixture.ts";
 import { turnEnv } from "./tokens.ts";
 import type { TurnLoop, TurnOps, TurnProject } from "./turn.ts";
 import {
@@ -195,7 +201,11 @@ import {
 	VM_BUSY_RETRY_MS,
 	writeVmFiles,
 } from "./turn.ts";
-import { prepareRunWorkspace, projectTurnUid } from "./turnUid.ts";
+import {
+	prepareRunOwnership,
+	prepareRunWorkspace,
+	projectTurnUid,
+} from "./turnUid.ts";
 import type {
 	Outcome,
 	ProposalSummary,
@@ -278,8 +288,6 @@ interface Recorded {
 		tools?: string | null;
 		config?: string | null;
 		sessionDir?: string;
-		guardConfig?: string | null;
-		guardExtension?: string | null;
 		boardCheck?: boolean;
 		skills?: string | null;
 		extensionPath?: string | null;
@@ -1090,9 +1098,11 @@ describe("turn loop", () => {
 		expect(run.tools).toBe("read,grep,glob,report_outcome,propose_task");
 		expect(run.config).toBe(join(dirname("ext.ts"), "retro.yml"));
 		expect(run.skills).toBe("retro");
-		// OTTR-1793: every retro carries the read guard of the check runs.
-		expect(run.guardExtension).toBe(join(dirname("ext.ts"), "read-guard.ts"));
-		expect(run.guardConfig).toBe(join(store.serverDir, "check-guard.yml"));
+		// The project user reads the transcripts, so no file of the board or of another project.
+		expect(run).toHaveProperty("localMerge", {
+			workspaceRoot: dirname(store.path),
+			readOnly: true,
+		});
 		expect(run.env).toEqual({
 			OTTR_RETRO: "1",
 			OTTR_PROJECTS: store.name,
@@ -1957,19 +1967,6 @@ describe("turn loop", () => {
 			await store.updateTask(retro.id, { keyLimited });
 			await loop.runTurn(store.name, retro.id);
 		}
-		// Each retro has the read guard and its extension (OTTR-1793). Only the guard of
-		// the limited one closes the other project, and neither closes its own.
-		expect(record.runs.map((r) => r.guardExtension)).toEqual(
-			Array(2).fill(join(dirname("ext.ts"), "read-guard.ts")),
-		);
-		const guards = record.runs.map((r) =>
-			readFileSync(r.guardConfig ?? "", "utf8"),
-		);
-		expect(guards.map((g) => g.includes(JSON.stringify(agent.path)))).toEqual([
-			false,
-			true,
-		]);
-		expect(guards[1]).not.toContain(JSON.stringify(store.path));
 		const envs = record.runs.map((r) => r.env);
 		expect(envs.map((e) => e?.OTTR_PROJECTS)).toEqual([
 			`${store.name}\n${agent.name}`,
@@ -17813,6 +17810,122 @@ describe("package list", () => {
 		},
 	);
 
+	// The uid switch is the whole protection, so only a root runner can prove it.
+	test.skipIf(process.platform !== "linux" || process.getuid?.() !== 0)(
+		"under a root runner, a check and a retro open their project but no file of the board or of another project",
+		async () => {
+			const umask = process.umask(0o022);
+			const root = uidFixtureDir("ottr-check-uid-");
+			const put = (...path: string[]) => {
+				const file = join(root, ...path);
+				mkdirSync(dirname(file), { recursive: true });
+				writeFileSync(file, "x");
+				return file;
+			};
+			const workspace = join(root, "workspace");
+			const env = {
+				OTTR_DATA_DIR: join(root, "data"),
+				OTTR_SERVER_DATA_DIR: join(root, "state", "projects"),
+				OTTR_BOARD_OMP_HOME: join(root, "board"),
+				OTTR_TURN_HOMES: join(root, "homes"),
+			};
+			const saved = Object.keys(env).map((k) => [k, process.env[k]] as const);
+			Object.assign(process.env, env);
+			const closed = [
+				put("state", "tracker.db"),
+				put("board", ".omp", "agent", "config.yml"),
+				put("workspace", "beta", "README.md"),
+				put("data", "beta", "sessions", "s.jsonl"),
+			];
+			const open = [
+				put("data", "alpha", "sessions", "s.jsonl"),
+				put("data", "alpha", "handoffs", "h.md"),
+			];
+			const provisionPaths = { passwd: put("passwd"), group: put("group") };
+			const bun = put("bun");
+			copyFileSync(process.execPath, bun);
+			chmodSync(bun, 0o755);
+			// The modes that the boot and the earlier turns of both projects leave.
+			closeStateDirs([join(root, "state"), env.OTTR_BOARD_OMP_HOME]);
+			for (const name of ["alpha", "beta"]) {
+				const cwd = join(workspace, name);
+				execFileSync("git", ["init", "-q", cwd], { env: fixtureGitEnv() });
+				const ids = projectTurnUid(name);
+				prepareRunOwnership([env.OTTR_DATA_DIR], workspace, cwd, ids, name);
+			}
+			const store = await ProjectStore.open(join(workspace, "alpha"));
+			const opened: Record<string, string[]> = {};
+			const ready = runResult({ outcome: { status: "ready", summary: "ok" } });
+			const startRun: TurnOps["startRun"] = async (o) => {
+				const readme = join(o.cwd, "README.md");
+				if (!o.tools) {
+					// No walk of the data folder: the check itself must get its new session folder.
+					prepareRunWorkspace(o.cwd, projectTurnUid("alpha"), workspace);
+					return { pid: 1, done: Promise.resolve(ready), kill: async () => {} };
+				}
+				const probe = `const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(join(o.sessionDir, "probe"))}, "");
+console.log(JSON.stringify(${JSON.stringify([...closed, ...open, readme])}.filter((path) => {
+	try { return fs.readFileSync(path); } catch { return false; }
+})));`;
+				const handle = await startRunWithBroker(
+					{
+						...o,
+						// Absent on a dispatch without the identity: then the probe runs as root.
+						localMerge: o.localMerge && { ...o.localMerge, provisionPaths },
+						auditProvisioned: undefined,
+						rulesAtStart: undefined,
+						launcher: (_command, _args, { cwd, env, uid, gid }) => {
+							const options = { cwd, env, uid, gid, encoding: "utf8" } as const;
+							const ran = spawnSync(bun, ["-e", probe], options);
+							expect(ran.status, ran.stderr).toBe(0);
+							opened[o.sessionDir] = JSON.parse(ran.stdout);
+							expect(opened[o.sessionDir]!.pop()).toBe(readme);
+							return spawn("true", { stdio: "pipe" });
+						},
+					},
+					realStartRun,
+					Promise.resolve({
+						broker: { url: "http://127.0.0.1:1", token: "fixture" },
+					} as LlmGateway),
+					mergeTurnIsolationEnabled(),
+				);
+				await handle.done;
+				return { ...handle, done: Promise.resolve(ready) };
+			};
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(baseRecord(), {
+					holdFollowUps: true,
+					workCheck: () => true,
+					diffText: async () => "diff",
+					createWorktree: async (o: { worktreePath: string }) => {
+						put(relative(root, o.worktreePath), "README.md");
+					},
+					startRun,
+				}),
+			);
+			try {
+				const work = await store.createTask("work please");
+				const retro = await store.createTask(`${RETRO_MARKER}r`, null, "retro");
+				for (const task of [work, retro])
+					await loop.runTurn(store.name, task.id);
+				expect(opened).toEqual({
+					[store.checkSessionsDir]: open,
+					[store.sessionsDir]: open,
+				});
+			} finally {
+				process.umask(umask);
+				await store.close();
+				for (const [k, v] of saved)
+					if (v === undefined) delete process.env[k];
+					else process.env[k] = v;
+				rmSync(root, { recursive: true, force: true });
+			}
+		},
+		60_000,
+	);
+
 	test("a merge turn whose session model cannot load reruns with the board's default role", async () => {
 		const { store, record, loop } = await setup({
 			holdFollowUps: true, // each turn runs via a direct runTurn
@@ -23225,41 +23338,6 @@ describe("review findings check", () => {
 		security: "critical" | "high" | null = null,
 	): RecordedFinding => ({ prompt, model: null, rank, security });
 
-	test.each([false, true])(
-		"the check of a card that a limited API key wrote to reads no other project (%p)",
-		async (keyLimited) => {
-			const record = baseRecord();
-			const { store, projects, loop } = await setupWith(record, {
-				startRun: async (o) => {
-					record.runs.push(o);
-					await o.onSession?.(`sess-${record.runs.length}`);
-					return {
-						pid: 4242,
-						done: Promise.resolve(
-							record.runs.length === 1
-								? runResult({
-										outcome: { status: "answered", summary: "review done" },
-										recorded: [finding("Fix x")],
-									})
-								: runResult({
-										finalText: '[{"id":1,"keep":true,"reason":""}]',
-									}),
-						),
-						kill: async () => {},
-					};
-				},
-			});
-			const other = await freshStore();
-			projects.set(other.name, fakeProject(other));
-			const review = await reviewCard(store);
-			await store.updateTask(review.id, { keyLimited });
-			await loop.runTurn(store.name, review.id);
-			expect(record.runs).toHaveLength(2);
-			const guard = readFileSync(record.runs[1]!.guardConfig ?? "", "utf8");
-			expect(guard.includes(JSON.stringify(other.path))).toBe(keyLimited);
-		},
-	);
-
 	test("recorded findings park the review, run one check, and file the kept ones", async () => {
 		const record = baseRecord();
 		record.recorded = [finding("Bug A", 1), finding("Bug B", 2)];
@@ -23304,12 +23382,11 @@ describe("review findings check", () => {
 		expect(check.tools).toBe("read,grep,glob");
 		expect(check.stripGithubToken).toBe(true);
 		expect(check.config).toBe(join(dirname("ext.ts"), "check.yml"));
-		// OTTR-985: the check writes its transcript to the server-only sessions dir.
 		expect(check.sessionDir).toBe(store.checkSessionsDir);
-		// OTTR-985: the check's read tool refuses server-only paths via the guard overlay.
-		expect(check.guardConfig).toBe(join(store.serverDir, "check-guard.yml"));
-		// OTTR-1793: the check loads the read-guard extension next to the overlay.
-		expect(check.guardExtension).toBe(join(dirname("ext.ts"), "read-guard.ts"));
+		expect(check).toHaveProperty("localMerge", {
+			workspaceRoot: dirname(store.path),
+			readOnly: true,
+		});
 		// The check opts out of the deployment memory overlay: check.yml says
 		// memory.backend: off, and null (not undefined) skips the overlay (OTTR-986).
 		expect(check.memoryConfigPath).toBeNull();
@@ -26808,12 +26885,11 @@ describe("work card check", () => {
 		expect(check.tools).toBe("read,grep,glob");
 		expect(check.stripGithubToken).toBe(true);
 		expect(check.config).toBe(join(dirname("ext.ts"), "check.yml"));
-		// OTTR-985: the check writes its transcript to the server-only sessions dir.
 		expect(check.sessionDir).toBe(store.checkSessionsDir);
-		// OTTR-985: the check's read tool refuses server-only paths via the guard overlay.
-		expect(check.guardConfig).toBe(join(store.serverDir, "check-guard.yml"));
-		// OTTR-1793: the check loads the read-guard extension next to the overlay.
-		expect(check.guardExtension).toBe(join(dirname("ext.ts"), "read-guard.ts"));
+		expect(check).toHaveProperty("localMerge", {
+			workspaceRoot: dirname(store.path),
+			readOnly: true,
+		});
 		// The check opts out of the deployment memory overlay (OTTR-986).
 		expect(check.memoryConfigPath).toBeNull();
 		expect(check.model).toBe("zai/glm-5.3-flash:medium");

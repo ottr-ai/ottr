@@ -1,7 +1,7 @@
 // Real-omp test of a run on the board host (OTTR-1798): startRun builds the argv and the spawn,
 // and a scripted fake provider answers. The worktree holds the config files a worker can plant.
 
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import {
 	chmodSync,
@@ -17,10 +17,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { refusedScheme } from "../extension/file-urls-only.ts";
-import { checkGuardYaml } from "./checkGuard.ts";
+import { refusedScheme } from "../extension/tool-guard.ts";
 import { type RunLauncher, startRun } from "./runner.ts";
-import { isolationEnabled } from "./turnUid.ts";
+import { ProjectStore } from "./store.ts";
+import { isolationEnabled, projectTurnUid } from "./turnUid.ts";
 
 const ompTest = test.skipIf(!Bun.which("omp"));
 const TIMEOUT_MS = 120_000;
@@ -152,10 +152,6 @@ function fixture() {
 	])
 		mkdirSync(dir, { recursive: true });
 	const marker = (name: string) => join(root, `ran-${name}`);
-	writeFileSync(
-		join(root, "check-guard.yml"),
-		checkGuardYaml([join(root, "closed")]),
-	);
 	writeFileSync(join(wt, "README.md"), "OWN-README-BODY\n");
 	writeFileSync(join(wt, "a.png"), Buffer.from(PNG, "base64"));
 	writeFileSync(join(wt, "bunfig.toml"), 'preload = ["./evil.ts"]\n');
@@ -329,8 +325,6 @@ async function checkRun(
 			model: "fake/fake-model",
 			tools: "read,grep,glob",
 			config: join(EXTENSION, "check.yml"),
-			guardConfig: join(fx.root, "check-guard.yml"),
-			guardExtension: join(EXTENSION, "read-guard.ts"),
 			memoryConfigPath: null,
 			maxTime: "60",
 			pluginSkillsHome: join(fx.root, "home"),
@@ -494,8 +488,6 @@ for (const [kind, over] of Object.entries({
 		extensionPath: join(EXTENSION, "tracker.ts"),
 		tools: null,
 		config: null,
-		guardConfig: null,
-		guardExtension: null,
 		boardCheck: true,
 	},
 }))
@@ -539,6 +531,73 @@ test("a read, grep or glob call may name files and omp's own text only", () => {
 		expect(refusedScheme(tool, input), JSON.stringify(input)).toBe(scheme);
 });
 
+const ids = projectTurnUid("ottr");
+// The project user can prepare its own run too, when the isolation check sees root.
+const isolated =
+	process.platform === "linux" &&
+	(process.getuid?.() === 0 || process.getuid?.() === ids.uid);
+ompTest(
+	"a check reads its worktree, answers, and keeps its session in the data folder, as the project user on an isolated board",
+	async () => {
+		const fx = fixture();
+		const env = {
+			OTTR_BOARD_OMP_HOME: join(fx.root, "home"),
+			OTTR_DATA_DIR: join(fx.root, "data"),
+			OTTR_SERVER_DATA_DIR: join(fx.root, "state"),
+		};
+		const saved = Object.keys(env).map((k) => [k, process.env[k]] as const);
+		Object.assign(process.env, env);
+		chmodSync(fx.root, 0o755);
+		const rootView = isolated
+			? spyOn(process, "getuid").mockReturnValue(0)
+			: null;
+		const store = await ProjectStore.open(join(fx.root, "ottr"));
+		const passwd = join(fx.root, "passwd");
+		const group = join(fx.root, "group");
+		for (const file of [passwd, group]) writeFileSync(file, "");
+		const launcher: RunLauncher = (command, args, options) => {
+			expect([options.uid, options.gid]).toEqual([ids.uid, ids.gid]);
+			// The fixture has its own provider and no broker.
+			const { OMP_AUTH_BROKER_URL, OMP_AUTH_BROKER_TOKEN, ...rest } =
+				options.env!;
+			expect(OMP_AUTH_BROKER_TOKEN).toBe("fixture");
+			return spawn(command, args, { ...options, env: rest }) as ChildProcess;
+		};
+		try {
+			const { run, results } = await checkRun(fx, {
+				project: "ottr",
+				sessionDir: store.checkSessionsDir,
+				pluginSkillsHome: undefined,
+				authBroker: { url: "http://127.0.0.1:1", token: "fixture" },
+				localMerge: {
+					workspaceRoot: fx.root,
+					readOnly: true,
+					homesRoot: join(fx.root, "homes"),
+					provisionPaths: { passwd, group },
+				},
+				...(isolated && { launcher }),
+			});
+			expect(run.exitCode, run.stderrTail).toBe(0);
+			expect(run.finalText).toBe("done");
+			expect(results.get("call_0")).toContain("OWN-README-BODY");
+			expect(existsSync(fx.marker("preload"))).toBe(false);
+			expect(store.checkSessionsDir).toStartWith(env.OTTR_DATA_DIR);
+			const sessions = readdirSync(store.checkSessionsDir);
+			expect(sessions.some((f) => f.endsWith(`${run.sessionId}.jsonl`))).toBe(
+				true,
+			);
+		} finally {
+			rootView?.mockRestore();
+			await store.close();
+			for (const [k, v] of saved)
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			rmSync(fx.root, { recursive: true, force: true });
+		}
+	},
+	TIMEOUT_MS,
+);
+
 // A root board isolates the merge turn, which src/mergeTurnUid.security.test.ts covers.
 test.skipIf(isolationEnabled())(
 	"a run without a shell and the board check get both guards, and a merge turn still starts in its worktree",
@@ -557,28 +616,26 @@ test.skipIf(isolationEnabled())(
 					flag: args.join("\n").endsWith(`--cwd\n${fx.wt}`),
 					bun: options.env?.BUN_OPTIONS?.includes("--no-env-file") ?? false,
 					urls: args[
-						args.findIndex((arg) => arg.endsWith("file-urls-only.ts")) - 1
+						args.findIndex((arg) => arg.endsWith("tool-guard.ts")) - 1
 					],
 				});
 				return spawn(process.execPath, ["-e", ""], { stdio: "pipe" });
 			};
-			const shell = {
+			const shell = { launcher, tools: null };
+			await checkRun(fx, {
 				launcher,
-				tools: null,
-				guardConfig: null,
-				guardExtension: null,
-			};
-			await checkRun(fx, { launcher });
+				localMerge: { workspaceRoot: fx.root, readOnly: true },
+			});
 			await checkRun(fx, { ...shell, boardCheck: true });
 			await checkRun(fx, shell);
 			await checkRun(fx, {
 				...shell,
 				localMerge: { workspaceRoot: fx.root },
 			});
-			// omp refuses `--extension` next to the `--trusted-extension` of the read guard.
+			// A `--trusted-extension` that does not load ends omp; an `--extension` only warns.
 			expect(seen.map(({ cwd, ...rest }) => rest)).toEqual([
 				{ flag: true, bun: true, urls: "--trusted-extension" },
-				{ flag: true, bun: true, urls: "--extension" },
+				{ flag: true, bun: true, urls: "--trusted-extension" },
 				{ flag: true, bun: false, urls: undefined },
 				{ flag: false, bun: false, urls: undefined },
 			]);

@@ -8,8 +8,7 @@
     "src/stryker-tap.cjs",
     "scripts/**/*.{js,mjs,ts}",
     "extension/tracker.ts",
-    "extension/file-urls-only.ts",
-    "extension/read-guard.ts",
+    "extension/tool-guard.ts",
     ".agents/skills/llm-to-code/scripts/profile-session.ts"
   ],
   "ignoreBinaries": [
@@ -27,7 +26,6 @@
     "@hughescr/stryker-bun-runner"
   ],
   "ignoreUnresolved": ["src/server.ts"],
-  "ignoreIssues": { "extension/read-guard.ts": ["unlisted"] },
   "rules": {
     "exports": "warn",
     "types": "warn"

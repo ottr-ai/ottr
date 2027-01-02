@@ -218,12 +218,13 @@ export const NO_FETCH_CONFIG = resolve(
 	"no-fetch.yml",
 );
 
-/** Refuses the read tool's URLs that start a program (OTTR-1798); startLocalRun adds it. */
-const FILE_URLS_EXTENSION = resolve(
+/** Allows only the tools of the run's list and no URL that starts a program
+ * (docs/specs/read-guard.md); startLocalRun adds it. */
+const TOOL_GUARD_EXTENSION = resolve(
 	import.meta.dir,
 	"..",
 	"extension",
-	"file-urls-only.ts",
+	"tool-guard.ts",
 );
 
 /** The `--only-mcp` name of a run with a pinned tool list: no server has it, so omp starts
@@ -241,10 +242,6 @@ export function buildOmpArgs(o: {
 	/** Non-empty: pinned tool list (`--tools`, and no MCP server), extension config (`--config`) or skill (`--skills`). */
 	tools?: string | null;
 	config?: string | null;
-	/** Server-only read guard overlay (src/checkGuard.ts, OTTR-985); null/omitted omits the pair (tests pin exact argv without it). Board-side check runs always carry it. */
-	guardConfig?: string | null;
-	/** Server-only read guard extension (extension/read-guard.ts, OTTR-1793) of the check and retro runs. Set: each extension of the run loads as `--trusted-extension`, so omp exits when one fails to load instead of running unguarded. */
-	guardExtension?: string | null;
 	skills?: string | null;
 	/** Non-empty caps the run's duration (`--max-time`); a hung check run must not hold a board slot forever. */
 	maxTime?: string | null;
@@ -253,12 +250,6 @@ export function buildOmpArgs(o: {
 	/** Plugin-skills overlay path (docs/specs/turn-home-plugin-skills.md); null omits the pair (tests pin exact argv without it). Production runs always carry it: the home's plugin skill dirs plus the project-level skill enables pinned off. */
 	pluginSkillsConfig?: string | null;
 }): string[] {
-	// omp only warns when an `--extension` fails to load, then runs without it. A guarded
-	// run takes `--trusted-extension` (a load failure ends omp), which cannot be mixed
-	// with `--extension`.
-	const extensionFlag = o.guardExtension
-		? "--trusted-extension"
-		: "--extension";
 	return [
 		"-p",
 		"--mode",
@@ -270,7 +261,7 @@ export function buildOmpArgs(o: {
 		// passes retro.yml after it (a later --config overlay wins per key).
 		...(o.extensionPath
 			? [
-					extensionFlag,
+					"--extension",
 					o.extensionPath,
 					"--config",
 					join(dirname(o.extensionPath), "run.yml"),
@@ -280,12 +271,6 @@ export function buildOmpArgs(o: {
 		...(o.model ? ["--model", o.model] : []),
 		...(o.tools ? ["--tools", o.tools, "--only-mcp", NO_MCP_SERVER] : []),
 		...(o.config ? ["--config", o.config] : []),
-		// The server-only read guard (OTTR-985) rides right after the run's own overlay; the
-		// later no-discovery/memory overlays touch other keys, so this cannot be overridden.
-		...(o.guardConfig ? ["--config", o.guardConfig] : []),
-		// The read-guard extension (OTTR-1793) checks every path a call can open against
-		// the overlay's folders: omp's own gate compares each path argument as a whole.
-		...(o.guardExtension ? [extensionFlag, o.guardExtension] : []),
 		...(o.skills ? ["--skills", o.skills] : []),
 		...(o.maxTime ? ["--max-time", o.maxTime] : []),
 		// Every run's cwd is a worker-writable worktree, so nothing in that tree may steer
@@ -2258,7 +2243,7 @@ interface StartOptions {
 	 * worker first. An accepted start clears the origin's record again
 	 * (OTTR-1677 send-back 3). */
 	noteWorkerStart?: (origin: string, accepted: boolean) => void;
-	/** Merge agents stay local but drop to the project uid on a root Linux board. */
+	/** Merge agents, checks and retros stay local but drop to the project uid on a root Linux board. */
 	localMerge?: LocalMergeIdentity;
 	/** Top-level names of the project dir a main-checkout run opens to the turn
 	 * uid (an interview's `AGENTS.md`, docs/specs/main-checkout-guard.md
@@ -2316,10 +2301,6 @@ interface StartOptions {
 	/** Pinned tool list / extension config / skill, passed to buildOmpArgs (a retro run). */
 	tools?: string | null;
 	config?: string | null;
-	/** Server-only read guard overlay path (src/checkGuard.ts); the check runs pass it, other runs leave it unset. */
-	guardConfig?: string | null;
-	/** Server-only read guard extension (extension/read-guard.ts, OTTR-1793) of the check and retro runs (buildOmpArgs). */
-	guardExtension?: string | null;
 	/** The board check: it has a shell, but runs only the board's own commands, so startLocalRun
 	 * gives it the guards of a run without a shell (OTTR-1798). */
 	boardCheck?: boolean;
@@ -2684,19 +2665,19 @@ async function startLocalRun(s: RunStart): Promise<RunHandle> {
 	// zero-auth loopback API, so the read tool must not fetch URLs (OTTR-982): an
 	// injected read of a loopback /api URL would otherwise pass the auth wall. The key
 	// names no other overlay's key, so the position after the memory overlay cannot clash.
-	const args = [...s.args, "--config", NO_FETCH_CONFIG];
+	let args = [...s.args, "--config", NO_FETCH_CONFIG];
 	// OTTR-1798: Bun and omp load bunfig.toml and the dotenv files of the launch folder,
 	// and a worker writes o.cwd. Only a merge turn, which runs the branch's own gates,
 	// launches there (docs/specs/merge-turn-uid.md); omp enters it by --cwd otherwise.
-	const neutral = o.localMerge === undefined;
+	const neutral = o.localMerge === undefined || o.localMerge.readOnly === true;
 	// A pinned tool list has no shell, and a board check runs only the board's commands, so
 	// no command needs the project's own config.
 	const pinned = neutral && (Boolean(o.tools) || o.boardCheck === true);
-	// omp refuses `--extension` next to `--trusted-extension` (buildOmpArgs).
+	// omp only warns when an `--extension` fails to load, then runs without it. A failed
+	// `--trusted-extension` ends omp instead, and omp refuses a mix of the two flags.
 	if (pinned)
-		args.push(
-			o.guardExtension ? "--trusted-extension" : "--extension",
-			FILE_URLS_EXTENSION,
+		args = [...args, "--extension", TOOL_GUARD_EXTENSION].map((arg) =>
+			arg === "--extension" ? "--trusted-extension" : arg,
 		);
 	if (neutral) args.push("--cwd", o.cwd);
 	// Every local child gets an explicit env so worker credentials never reach a turn (R3-6/D6).
@@ -2765,7 +2746,7 @@ async function startLocalRun(s: RunStart): Promise<RunHandle> {
 	// unwinding the dirs that did park, so the worktree keeps its committed content.
 	const parked: ParkedDir[] = [];
 	try {
-		parkCustomToolDirs(o.cwd, parked, s.localMerge !== null);
+		parkCustomToolDirs(o.cwd, parked, s.localMerge !== null && !neutral);
 	} catch (err) {
 		restoreParkedToolDirs(parked, sink);
 		if (s.localMerge === null) removeTree(scratch);
@@ -2794,8 +2775,11 @@ async function startLocalRun(s: RunStart): Promise<RunHandle> {
 		// omp starts Bun children (the mnemopi embed worker) in the worktree after --cwd.
 		// Forward slashes: BUN_OPTIONS splits like a shell line.
 		if (pinned) {
-			const bunfig = join(scratch, "bunfig.toml");
+			// The project user owns the scratch of an isolated run and could plant a link there,
+			// so root writes only into its own folder.
+			const bunfig = join(s.localMerge?.runtimeDir ?? scratch, "bunfig.toml");
 			writeFileSync(bunfig, "");
+			chmodSync(bunfig, 0o444);
 			env.BUN_OPTIONS = `"--config=${bunfig.replaceAll("\\", "/")}" --no-env-file`;
 		}
 		child = launch("omp", args, {

@@ -2000,7 +2000,7 @@ export class ProjectStore {
 	readonly path: string;
 	readonly name: string;
 	readonly tasksDir: string;
-	/** Server-only dir (serverDirFor): tasks.db, the fork cache, and checkSessionsDir. */
+	/** Server-only dir (serverDirFor): tasks.db and the fork cache. */
 	readonly serverDir: string;
 	/** The project's saved Stryker mutation caches (docs/specs/mutation-cache.md):
 	 * `<serverDir>/mutation-cache/`, created on first use. Server-only state, so a
@@ -2009,9 +2009,9 @@ export class ProjectStore {
 	/** Anchor for confined writes below tasksDir (dataRootFor). */
 	readonly dataRoot: string;
 	readonly sessionsDir: string;
-	/** Sessions of the board-side check runs (startCheckRun): under the server-only dir, so a
-	 * check transcript that captures a read of server-only state never lands on the
-	 * worker-shared data volume (OTTR-985). Equals sessionsDir when OTTR_SERVER_DATA_DIR is unset. */
+	/** Sessions of the board-side check runs (startCheckRun): in the data folder, where the
+	 * project user that runs the check can write (docs/specs/read-guard.md), and apart from
+	 * the turns, so that the usage page shows the checks in their own row. */
 	readonly checkSessionsDir: string;
 	readonly worktreesDir: string;
 
@@ -2037,7 +2037,7 @@ export class ProjectStore {
 		this.mutationCacheDir = join(this.serverDir, "mutation-cache");
 		this.dataRoot = dataRootFor(projectPath);
 		this.sessionsDir = join(this.tasksDir, "sessions");
-		this.checkSessionsDir = join(this.serverDir, "sessions");
+		this.checkSessionsDir = join(this.tasksDir, "check-sessions");
 		this.worktreesDir = join(projectPath, ".worktrees");
 		this.db = db;
 
@@ -2486,9 +2486,8 @@ export class ProjectStore {
 		mkdirBelow(dataRootFor(root), tasksDir);
 		const serverDir = serverDirFor(root);
 		mkdirSync(serverDir, { recursive: true });
-		// startCheckRun writes its transcripts here; omp creates the file lazily, the dir must
-		// exist first (OTTR-985).
-		mkdirSync(join(serverDir, "sessions"), { recursive: true });
+		// startCheckRun gives this dir to the project user, so it must exist first.
+		mkdirBelow(dataRootFor(root), join(tasksDir, "check-sessions"));
 		const dbPath = join(serverDir, "tasks.db");
 		// Shared PRAGMA + instance-lock sequence (R2-9): one live opener per db file
 		// (incident 2026-10-06); a refused opener throws with the holder named, handle closed.

@@ -10,10 +10,6 @@ import { keyLimited, keyLimitedCards, keyMark } from "./apiKeys.ts";
 import type { ensureProjectPackages } from "./apt.ts";
 import { leadFingerprint, leadTitleKey } from "./auditLeads.ts";
 import {
-	checkGuardExtensionPath,
-	ensureCheckGuardOverlay,
-} from "./checkGuard.ts";
-import {
 	CODE_SCAN_ALERTS_FILE,
 	CODE_SCAN_FALLBACK_MARKER,
 	codeScanAlertsFileText,
@@ -8784,20 +8780,6 @@ export function createTurnLoop(
 		});
 	}
 
-	/** The read guard of a run on the host of the board. For a card that a limited API key wrote
-	 * to, it also closes the folders of all other projects (docs/specs/api-keys.md "Turns"). */
-	async function hostReadGuard(
-		store: ProjectStore,
-		id: string,
-	): Promise<string> {
-		const foreign = (await keyLimited(projects, store.name, id))
-			? projectRootsFor(projects.values())
-					.filter((p) => p.project !== store.name)
-					.flatMap((p) => p.roots)
-			: [];
-		return ensureCheckGuardOverlay(store.serverDir, process.env, foreign);
-	}
-
 	/** The run's own prompt: a reply into the session, the raw release/interview/retro/check
 	 * prompt with the resume note appended, or the work/merge prompt. A fresh session
 	 * (resumePlan folds the reply into its note) must not swallow a pending reply: workPrompt
@@ -9696,6 +9678,10 @@ export function createTurnLoop(
 			// OTTR-1365: the interview saves AGENTS.md in the protected main checkout, so
 			// the layout grants the turn that one file (docs/specs/main-checkout-guard.md).
 			...(idn.interview && { mainFiles: ["AGENTS.md"] }),
+			// The retro runs on the board host as the project user (docs/specs/read-guard.md).
+			...(idn.retroCard && {
+				localMerge: { workspaceRoot: dirname(e.path), readOnly: true as const },
+			}),
 			...(kind === "merge" && {
 				// OTTR-1470: the card's model rides the merge identity, so the merge
 				// home's model preflight can refuse a selector that home cannot
@@ -9741,12 +9727,6 @@ export function createTurnLoop(
 			// OTTR-994: the identity key survives stripBoard on the worker request.
 			project: store.name,
 			...turnRunTools(idn),
-			// OTTR-1793: each retro runs on the board host and reads worker-written text,
-			// so each one carries the read guard of the check runs.
-			...(idn.retroCard && {
-				guardConfig: await hostReadGuard(store, id),
-				guardExtension: checkGuardExtensionPath(ops.extensionPath),
-			}),
 			dataRoot: store.dataRoot,
 			logPath: await store.logPath(id),
 			onLog: () => ops.notifyLog(name, id),
@@ -16937,16 +16917,10 @@ Do not push: the server pushes with its stored credentials.`;
 			...(checkMeter !== null && { onUsage: checkMeter.onUsage }),
 			cwd: st.loc.wt,
 			prompt: input,
-			// Server-only dir (OTTR-985): the check runs in the server container, so a
-			// worker-planted symlink it reads (REVIEW.md, the transcript path) must never
-			// persist its content on the worker-shared data volume.
 			sessionDir: st.store.checkSessionsDir,
-			// The read guard (OTTR-985): a symlinked REVIEW.md naming server-only state is
-			// refused by the read tool instead of rendered into the transcript and the log.
-			guardConfig: await hostReadGuard(st.store, st.id),
-			// OTTR-1793: omp's gate compares each path argument as a whole; the extension
-			// checks every path that the call can open.
-			guardExtension: checkGuardExtensionPath(ops.extensionPath),
+			// The check runs on the board host beside worker-written links and paths, so it
+			// runs as the project user, like a merge turn (docs/specs/read-guard.md).
+			localMerge: { workspaceRoot: dirname(st.store.path), readOnly: true },
 			extensionPath: null,
 			resumeId: null,
 			// The check reads worker-written text (REVIEW.md, the diff, the report) as

@@ -82,8 +82,8 @@ with `--cwd`. A run without a shell (checks, retro, scout, sweep) and the board 
 a shell does not get it, because the commands of the project need their own `bunfig.toml`. Merge turns start in the worktree
 (docs/specs/merge-turn-uid.md). `extension/no-fetch.yml` sets `images.urls.enabled` to false,
 because the `.omp/config.yml` of a worktree can name an upload command that omp runs.
-The same runs load `extension/file-urls-only.ts`, which refuses `git://`, `ssh://` and each other URL
-that can start a program. Without it, a `git://diff` read runs the filter commands of the repository
+The same runs load `extension/tool-guard.ts`. It allows only the tools of the run's tool list, and it
+refuses `git://`, `ssh://` and each other URL that can start a program. Without it, a `git://diff` read runs the filter commands of the repository
 that the `.git` file of the worktree names.
 
 Two limits stay. omp still reads the other settings in `.omp/config.yml` of the worktree (card
@@ -2406,18 +2406,9 @@ next local run restores such a leftover before it parks again. Worker and VM tur
 loading project custom tools: they run inside the worker sandbox, where this code
 execution is the point.
 
-The read guard of the work check, the review check and each retro
-([read-guard.md](specs/read-guard.md)) closes the server-only folders only in part. At least
-these five forms get through it:
-
-- a part that starts with `www.`: the guard takes it for a URL,
-- a part that starts with `http:/` or `https://`: the guard takes it for a URL,
-- a part of the form `xx:rest`: the guard skips its wildcard and member checks for it,
-- a path list in a JSON string array: the guard does not decode it,
-- a quoted part with `\` in a list: `grep` and `glob` change `\` to `/` after the check.
-
-A `read` of a parent folder also lists two levels, so it shows the file names in a closed
-folder. Card OTTR-1804 allows only plain paths. A plain path must have no `\` and no quotes.
+On a board with isolation, the work check, the review check and each retro run as the system
+user of their project, like a merge turn ([read-guard.md](specs/read-guard.md)). So they cannot
+open the state folder, the home of the board or the files of another project.
 
 ### The data boundary
 
@@ -2430,13 +2421,13 @@ Server-only, in `/app/.tasks/projects/<project>/` on the `ottr-state` volume:
 - The cwd of the fork `ls-remote` call.
 - The saved Stryker mutation caches (`mutation-cache/`; spec: [docs/specs/mutation-cache.md](specs/mutation-cache.md)).
 
-Shared, in `/data/<project>/` on the `ottr-data` volume: sessions, logs, images,
-handoffs, quarantine, release notes and the project icon.
+Shared, in `/data/<project>/` on the `ottr-data` volume: sessions, sessions of
+the checks, logs, images, handoffs, quarantine, release notes and the project icon.
 
 At each start, the board gives its state folder (`/app/.tasks`), `OTTR_SERVER_DATA_DIR` and
-`OTTR_BACKUP_DIR` the mode `0700`. A merge turn runs in the server container as the user of
-its project, so without this step it could read the databases of all projects. The boot log
-names a folder that stays open.
+`OTTR_BACKUP_DIR` the mode `0700`. A merge turn, a check and a retro run in the server container
+as the user of their project, so without this step they could read the databases of all projects.
+The boot log names a folder that stays open.
 
 Why: a worker can write each file on `/data`. With this split, such a worker cannot change
 the release command or other settings that the server runs. It cannot change the trusted

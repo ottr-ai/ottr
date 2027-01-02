@@ -82,7 +82,7 @@ The agent of a card can read the committed files of each project (`read_project_
   - the copy of a cancelled Dependabot card
 - Three board texts quote many cards and take no mark. They leave out the texts of marked cards: the facts of a retro, the note of the duplicate gate, and the follow-up card of a production check.
 - `read_project_tree` refuses each other project, also for a microVM turn. `sandbox_run` does the same. The answer does not tell if the other project exists.
-- The work check, the review check and the retro of such a card work on the host of the board with read tools. Their read guard closes the checkouts and the data folders of all other projects.
+- The work check, the review check and the retro of such a card work on the host of the board with read tools. On a board with isolation, they run as the system user of the project, so the checkouts and the data folders of all other projects are closed (docs/specs/read-guard.md). A board without isolation has one user for everything, so these runs can read there what a work turn can read.
 - `sync_gate` refuses such a card, because each gate reads or writes files of other projects. For a card of `agent-data`, an admin must do this check.
 - The retro of such a card files only into its own project. The board drops a proposal for another project and writes one line into the card log.
 - A scout proposal follows the scout card. Thus the run of a marked card can send a scout verdict only when it is the run of that scout.
@@ -103,7 +103,6 @@ A key limits a cooperative agent and a remote client. It does not stop a program
 
 ## Accepted limits
 
-- **Open until card OTTR-1804 is merged:** the read guard of the work check, the review check and the retro still lets some unusual forms of a path pass (docs/specs/read-guard.md "Limits"). Create no key for a program that you do not trust until that card is merged.
 - A fresh session does not delete the old one. Its file stays in the data folder of the project, and the card keeps the texts that the old session wrote: its reports, its question, its log and its commits.
 - When a key steers a card that runs, and that run then ends with a question, the answer of the user on the board does not repeat the question for the fresh session.
 - The origin of a question is its exact text. An agent would have to ask in the exact words of a board message. The worst result is that a `write` key resumes the card. It never merges.

@@ -1,5 +1,8 @@
-// Loaded by startLocalRun for the board's runs without a shell (OTTR-1798). omp's read, grep and
-// glob also take URLs, and some of them start a program that files of the worker-written worktree
+// Loaded by startLocalRun for the board's runs without a shell and for the board check
+// (docs/specs/read-guard.md). It holds two rules.
+// 1. omp offers extension tools and `report_issue` besides `--tools`, so a run with a tool list
+// may call only the tools of its list (OTTR-1807).
+// 2. omp's read, grep and glob also take URLs, and some of them start a program that files of the worker-written worktree
 // steer: git://diff runs the filter commands of the repository that `.git` names, and ssh:// dials
 // the hosts of `ssh.json`. So a call may name only the schemes that read files or omp's own text.
 
@@ -31,6 +34,10 @@ export function refusedScheme(toolName: string, input: object) {
 	return undefined;
 }
 
+/** omp's memory tools run besides the list: a retro stores and reads its lessons with them.
+ * A check run has its memory off (check.yml), so omp gives it none. */
+const MEMORY_TOOLS = ["recall", "retain", "reflect"];
+
 export default function (pi: {
 	on(
 		event: "tool_call",
@@ -40,7 +47,15 @@ export default function (pi: {
 		}) => { block: true; reason: string } | undefined,
 	): void;
 }): void {
+	// The board check has a shell and no list.
+	const at = process.argv.indexOf("--tools");
+	const listed =
+		at < 0
+			? null
+			: [...MEMORY_TOOLS, ...(process.argv[at + 1]?.split(",") ?? [])];
 	pi.on("tool_call", ({ toolName, input }) => {
+		if (listed !== null && !listed.includes(toolName))
+			return { block: true, reason: `${toolName} is not a tool of this run` };
 		if (!["read", "grep", "glob"].includes(toolName)) return undefined;
 		const scheme = refusedScheme(toolName, input ?? {});
 		return scheme === undefined
