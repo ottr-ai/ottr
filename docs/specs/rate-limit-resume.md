@@ -117,11 +117,11 @@ stayed parked for 8 h 49 min until a person replied.
 
 ### Limits
 
-- A 429 of a fallback hides the earlier quota stop, so the next turn can start that provider too soon.
-- A quota stop after a retry does not see the earlier stop, so the board can use a third provider.
-- After a model restore, a 429 of the default model asks for a sign-in and starts no retry.
-- When a check replaces the retry park of a review turn, the count still includes that retry.
-- When the settle fails after the park, the card resumes, but the count does not include that retry.
+- After a quota stop of provider A and a 429 of its fallback B, the park carries no recorded reset of A. The next pick can choose A before its reset, and the card stops there once more.
+- When fallback B reaches its own quota after the timed retry, the hold sees only the stop of B. It can send the card to a third provider instead of waiting for the earlier reset.
+- The restore marker of the previous turn wins over the 429 rule. A card that the board moved back to its default model, and that then gets a 429, asks for sign-in help and gets no timer.
+- The counter also counts a retry that a review check prevented. The next wait is then 15 minutes, not 5.
+- When the capture of the turn data fails after the timed park is stored, the counter misses that retry. A fourth 429 can then queue the card once more.
 
 ## Unchanged
 
