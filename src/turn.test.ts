@@ -1916,11 +1916,19 @@ describe("turn loop", () => {
 			await store.updateTask(retro.id, { keyLimited });
 			await loop.runTurn(store.name, retro.id);
 		}
-		// Its read guard closes the other project, and no other retro has a guard.
-		expect(record.runs[0]!.guardConfig).toBeUndefined();
-		const guard = readFileSync(record.runs[1]!.guardConfig ?? "", "utf8");
-		expect(guard).toContain(JSON.stringify(agent.path));
-		expect(guard).not.toContain(JSON.stringify(store.path));
+		// Each retro has the read guard and its extension (OTTR-1793). Only the guard of
+		// the limited one closes the other project, and neither closes its own.
+		expect(record.runs.map((r) => r.guardExtension)).toEqual(
+			Array(2).fill(join(dirname("ext.ts"), "read-guard.ts")),
+		);
+		const guards = record.runs.map((r) =>
+			readFileSync(r.guardConfig ?? "", "utf8"),
+		);
+		expect(guards.map((g) => g.includes(JSON.stringify(agent.path)))).toEqual([
+			false,
+			true,
+		]);
+		expect(guards[1]).not.toContain(JSON.stringify(store.path));
 		const envs = record.runs.map((r) => r.env);
 		expect(envs.map((e) => e?.OTTR_PROJECTS)).toEqual([
 			`${store.name}\n${agent.name}`,

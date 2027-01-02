@@ -34,12 +34,11 @@ Their read tools must not open the server-only folders.
 
 ## Limited API keys (OTTR-1681)
 
-When OTTR-1681 is on `main`:
-
-- Give each check and each retro the overlay of `hostReadGuard`.
-  For a card of a limited key, it adds the folders of all other projects.
-  The extension then checks that list without a change.
-- Remove the warnings about OTTR-1793 from `docs/specs/api-keys.md`, `docs/api.md` and `src/ui/settings.tsx`.
+- Each check and each retro gets the overlay of `hostReadGuard` (`src/turn.ts`).
+  For a card of a limited key, that overlay also closes the folders of all other projects.
+  The extension reads the same setting, so it checks those folders too.
+- The warnings about OTTR-1793 are still in `docs/specs/api-keys.md`, `docs/api.md` and `src/ui/settings.tsx`.
+  Card OTTR-1795 removes them.
 
 ## Acceptance
 
