@@ -395,11 +395,18 @@ function checkEventsFor(args: readonly string[]): unknown[] {
 	return checkEvents(m === -1 ? "unknown/none" : (args[m + 1] ?? ""));
 }
 
+/** Where the agent works: the board starts omp in a neutral folder and names the worktree with
+ * `--cwd` (OTTR-1798). Only a merge turn starts in its worktree. */
+function workFolder(args: readonly string[], started: unknown): string {
+	const at = args.indexOf("--cwd");
+	return at === -1 ? String(started) : (args[at + 1] ?? "");
+}
+
 const launcher: RunLauncher = (_command, args, options) => {
 	const pid = nextPid++;
 	const fake = new FakeOmp(pid);
 	livePids.add(pid);
-	const cwd = String(options.cwd);
+	const cwd = workFolder(args, options.cwd);
 	fake.onPrompt = () => {
 		const prompt = fake.written.join("");
 		launches.push({ args, prompt, cwd });
@@ -452,7 +459,7 @@ const liveStopRuns = new Set<FakeOmp>();
 const stopLauncher: RunLauncher = (_command, args, options) => {
 	const fake = new FakeOmp(undefined);
 	stopChildren.push(fake);
-	const cwd = String(options.cwd);
+	const cwd = workFolder(args, options.cwd);
 	const at = (flag: string) =>
 		args.includes(flag) ? (args[args.indexOf(flag) + 1] ?? null) : null;
 	fake.onPrompt = () => {
