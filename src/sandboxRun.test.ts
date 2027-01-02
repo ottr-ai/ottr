@@ -234,6 +234,8 @@ describe("runSandboxJob", () => {
 		// Trailing slashes come off the runner URL.
 		expect(call.url).toBe("http://vm-runner:8080/validate");
 		expect(call.init.method).toBe("POST");
+		// The answer comes with the job's end, past Bun's own 300 s cut.
+		expect(call.init).toMatchObject({ timeout: false });
 		// The token rides the wire only.
 		expect(call.init.headers).toEqual({
 			"x-otwr-token": TOKEN,

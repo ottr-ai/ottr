@@ -306,12 +306,14 @@ export async function runSandboxJob(
 			},
 		};
 
-		// No client-side timeout: the runner kills the job at VM_VALIDATE.timeoutSec
-		// and the VM at timeoutSec + lifetimeSlackSec, then answers.
+		// No client-side timeout (longWaitFetchInit): the runner kills the job at
+		// VM_VALIDATE.timeoutSec and the VM at timeoutSec + lifetimeSlackSec, then
+		// answers. On a busy host one job of the root test gate runs past 300 s.
 		const fetchImpl = o.fetchImpl ?? fetch;
 		const post = () =>
 			fetchImpl(`${base}/validate`, {
 				method: "POST",
+				...longWaitFetchInit(),
 				headers: {
 					// The token rides the wire only, like /run; it never enters the
 					// request body or any text this function returns.
@@ -443,7 +445,8 @@ export type SandboxBoardResult =
 
 /**
  * The fetch init of every board leg that waits minutes without a byte (the
- * sandbox job, the sync gate, the gate-slot long poll): Bun arms a fetch's
+ * sandbox job, the sync gate, the gate-slot long poll) and of the board's own
+ * call to the microVM runner: Bun arms a fetch's
  * socket with an absolute ~300 s deadline at connect time and never re-arms
  * it while the response headers wait (src/http/lib.rs IDLE_TIMEOUT_SECONDS,
  * default 300 s; OTTR-1432 parked two cards this way), so a long poll or a
