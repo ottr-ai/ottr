@@ -1303,11 +1303,16 @@ export function ompSessionStores(
 			dir: e.store.sessionsDir,
 			folder: mirrorFolderName(name),
 		});
-		stores.push({
+		const checks = {
 			name: `${name} checks`,
-			dir: e.store.checkSessionsDir,
 			folder: mirrorFolderName(`${name} checks`),
-		});
+		};
+		stores.push({ ...checks, dir: e.store.checkSessionsDir });
+		// The checks wrote here before OTTR-1810. Without OTTR_SERVER_DATA_DIR, it is the
+		// sessions dir of the project.
+		const old = join(e.store.serverDir, "sessions");
+		if (resolve(old) !== resolve(e.store.sessionsDir) && existsSync(old))
+			stores.push({ ...checks, dir: old });
 	}
 	return stores;
 }

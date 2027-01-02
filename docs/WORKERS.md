@@ -2408,7 +2408,7 @@ execution is the point.
 
 On a board with isolation, the work check, the review check and each retro run as the system
 user of their project, like a merge turn ([read-guard.md](specs/read-guard.md)). So they cannot
-open the state folder, the home of the board or the files of another project.
+open the state folder, the secret folders in the home of the board or the files of another project.
 
 ### The data boundary
 
@@ -2424,8 +2424,9 @@ Server-only, in `/app/.tasks/projects/<project>/` on the `ottr-state` volume:
 Shared, in `/data/<project>/` on the `ottr-data` volume: sessions, sessions of
 the checks, logs, images, handoffs, quarantine, release notes and the project icon.
 
-At each start, the board gives its state folder (`/app/.tasks`), `OTTR_SERVER_DATA_DIR` and
-`OTTR_BACKUP_DIR` the mode `0700`. A merge turn, a check and a retro run in the server container
+With `OTTR_SERVER_DATA_DIR`, the board gives these folders the mode `0700` at each start: its state
+folder (`/app/.tasks`), `OTTR_SERVER_DATA_DIR`, `OTTR_BACKUP_DIR`, and `.omp/agent` and `.config` in
+its home. The home itself stays open, because merge turns run plugins from it. A merge turn, a check and a retro run in the server container
 as the user of their project, so without this step they could read the databases of all projects.
 The boot log names a folder that stays open.
 

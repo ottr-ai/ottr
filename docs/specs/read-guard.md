@@ -10,8 +10,15 @@ Thus the operating system closes the files, and the board checks no path.
 - Such a run can open exactly what a merge turn of the project can open
   ([merge-turn-uid.md](merge-turn-uid.md)).
 - It reads its worktree and the data folder of its project: transcripts, logs and handoffs.
-- It cannot open the state folder, the home of the board, or the data and the checkout of
-  another project.
+- It cannot open the state folder, the secret folders in the home of the board, or the data and
+  the checkout of another project.
+- At the boot, the board closes its state folder and the folders `.omp/agent` and `.config` of its
+  home. It does not close the home itself: each merge turn runs plugins from
+  `.alate/layers/<id>/.omp/plugins` in that home, so the mode `0700` breaks each merge and check.
+- This step runs only with `OTTR_SERVER_DATA_DIR`. Without it, the state folder can also be the
+  `.tasks` folder of a project, and the user of that project must pass through it. Such a board
+  has no data boundary.
+- A check and a retro get no GitHub read token.
 - `startCheckRun` and the retro dispatch (`src/turn.ts`) pass `localMerge` with `readOnly`.
 - `prepareLocalMerge` (`src/mergeTurnUid.ts`) then makes only the private home, the account
   entry and the scratch folder. It gives the session folder to the user.
@@ -39,7 +46,8 @@ starts no MCP server. When an extension of these runs does not load, omp stops.
 - All processes of one project in the server container have the same user. So a merge turn can disturb a check of the same project.
 - Files of the worktree can still change the instructions of a check (`.omp/SYSTEM.md`, rules, settings). This concerns the verdict, not the secrets. It is a card of its own.
 - A check cannot open the checkouts of other projects any more.
-- Without Hindsight, omp keeps its memory in the home. The private home of a retro ends with the run, so a retro on a board with isolation then stores no lesson.
+- A new project is closed at its first turn, as for merge turns today. Until then, a run of another project can read its checkout and its data.
+- A retro has no memory tools, with any backend (OTTR-1816). The board takes the lessons from its report, so nothing gets lost.
 
 ## Acceptance
 

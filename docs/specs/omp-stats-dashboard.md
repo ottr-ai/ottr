@@ -88,7 +88,8 @@ mirror under `<base>/agent/sessions`:
 - Sources, the same as the omp usage card: the board store
   (`<boardOmpHome>/.omp/agent/sessions`), the workers' store (`~/.omp/agent/sessions`) when
   it is another dir, and each project's `store.sessionsDir`
-  and `store.checkSessionsDir`.
+  and `store.checkSessionsDir`. The old folder of the check sessions (`sessions` below the
+  server-only folder) feeds the same row and the same mirror folder.
 - A store keeps its folder layout: each subfolder maps to the mirror folder of the same
   name. Two stores with the same folder name share it (file names are unique).
 - A project dir (flat: the files sit directly in it) maps to the folder

@@ -23,6 +23,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	readlinkSync,
 	realpathSync,
@@ -117,8 +118,13 @@ import {
 	taskEntryKey,
 } from "./notifications.ts";
 import type { OmpStats, OmpStatsAnswer, OmpUsageTotals } from "./ompStats.ts";
+import {
+	buildOmpStatsReport,
+	newSessionUsageCache,
+	scanSessionUsageIncremental,
+} from "./ompStats.ts";
 import type { DashboardState, OmpStatsDashboard } from "./ompStatsDashboard.ts";
-import { mirrorFolderName } from "./ompStatsMirror.ts";
+import { mirrorFolderName, mirrorSessions } from "./ompStatsMirror.ts";
 import { OMP_PACKAGE_URL } from "./ompWatch.ts";
 import { summarizeCmd } from "./orphans.ts";
 import { PRODUCTION_CHECK_HINT } from "./productionCheck.ts";
@@ -40914,30 +40920,71 @@ describe("allCards in the state frame (docs/specs/card-lookup-scope.md)", () => 
 });
 
 describe("ompSessionStores", () => {
-	/** A store stand-in: only the two sessions dirs the store list reads. */
-	const fakeEntry = (sessionsDir: string, checkSessionsDir: string): Entry =>
+	/** A store stand-in: only the dirs the store list reads. */
+	const entry = (data: string, server: string): Entry =>
 		({
-			store: { sessionsDir, checkSessionsDir } as ProjectStore,
+			store: {
+				sessionsDir: join(data, "sessions"),
+				checkSessionsDir: join(data, "check-sessions"),
+				serverDir: server,
+			} as ProjectStore,
 		}) as unknown as Entry;
 
-	test("the check sessions of a project are a store of their own", () => {
+	test("an old check session still counts in the row and the mirror folder of the checks", async () => {
 		const base = mkdtempSync(join(tmpdir(), "ottr-stores-"));
-		const split = new Map([
-			[
-				"proj",
-				fakeEntry(
-					join(base, "data/proj/sessions"),
-					join(base, "data/proj/check-sessions"),
+		try {
+			const data = join(base, "data/proj");
+			const old = join(base, "server/proj/sessions");
+			const line = JSON.stringify({
+				type: "message",
+				message: { role: "assistant", model: "m", usage: { input: 5 } },
+			});
+			for (const file of [
+				join(data, "sessions/turn.jsonl"),
+				join(data, "check-sessions/new.jsonl"),
+				join(old, "old.jsonl"),
+			]) {
+				mkdirSync(dirname(file), { recursive: true });
+				writeFileSync(file, `${line}\n`);
+			}
+			const own = (server: string) =>
+				ompSessionStores(new Map([["proj", entry(data, server)]])).filter((s) =>
+					s.name.startsWith("proj"),
+				);
+			const stores = own(join(base, "server/proj"));
+			const report = buildOmpStatsReport(
+				await Promise.all(
+					stores.map(async ({ name, dir }) => ({
+						name,
+						answer: await scanSessionUsageIncremental(
+							dir,
+							newSessionUsageCache(),
+						),
+					})),
 				),
-			],
-		]);
-		const stores = ompSessionStores(split);
-		const proj = stores.find((s) => s.name === "proj")!;
-		expect(proj.dir).toBe(join(base, "data/proj/sessions"));
-		expect(proj.folder).toBe(mirrorFolderName("proj"));
-		const checks = stores.find((s) => s.name === "proj checks")!;
-		expect(checks.dir).toBe(join(base, "data/proj/check-sessions"));
-		expect(checks.folder).toBe(mirrorFolderName("proj checks"));
+				1,
+			);
+			expect(
+				report.sources.map((s) => [
+					s.name,
+					s.answer.stats?.overall.totalRequests,
+				]),
+			).toEqual([
+				["proj", 1],
+				["proj checks", 2],
+			]);
+			await mirrorSessions(join(base, "mirror"), stores);
+			expect(
+				readdirSync(
+					join(base, "mirror", mirrorFolderName("proj checks")),
+				).sort(),
+			).toEqual(["new.jsonl", "old.jsonl"]);
+			// Without OTTR_SERVER_DATA_DIR, the old folder is the sessions dir of the turns.
+			expect(own(data).map((s) => s.name)).toEqual(["proj", "proj checks"]);
+			expect(own(join(base, "none"))).toHaveLength(2);
+		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
 	});
 });
 

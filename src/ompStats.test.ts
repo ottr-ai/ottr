@@ -794,4 +794,24 @@ describe("buildOmpStatsReport", () => {
 		expect(report.overall.totalRequests).toBe(10);
 		expect(report.overall.totalCost).toBe(10);
 	});
+
+	test("two stores of one name are one row, and a failed one leaves the row without a sum", () => {
+		const row = (totalRequests: number, note: string) => ({
+			name: "lumen checks",
+			answer: { stats: stats({ totalRequests }), error: null, notes: [note] },
+		});
+		const joined = buildOmpStatsReport([row(3, "new"), row(4, "old")], 1);
+		expect(joined.sources).toHaveLength(1);
+		expect(joined.sources[0]!.answer.stats?.overall.totalRequests).toBe(7);
+		expect(joined.sources[0]!.answer.notes).toEqual(["new", "old"]);
+		expect(joined.overall.totalRequests).toBe(7);
+		const down = { stats: null, error: "down" };
+		for (const pair of [
+			[row(3, "new"), { name: "lumen checks", answer: down }],
+			[{ name: "lumen checks", answer: down }, row(3, "new")],
+		])
+			expect(buildOmpStatsReport(pair, 1).sources).toEqual([
+				{ name: "lumen checks", answer: down },
+			]);
+	});
 });

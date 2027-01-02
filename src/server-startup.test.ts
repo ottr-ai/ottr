@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { smokeEnv } from "../scripts/boot-smoke-env.ts";
@@ -178,4 +178,60 @@ test.each([
 		}
 	},
 	20_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"the boot closes the state and the secret folders of the board home, only with a server data dir",
+	async () => {
+		const modes = async (withServerDir: boolean) => {
+			const root = mkdtempSync(join(tmpdir(), "ottr-startup-"));
+			const names = [
+				"state/.tasks",
+				"server",
+				"backup",
+				"home/.omp/agent",
+				"home/.config",
+				"home",
+			];
+			for (const name of names) {
+				mkdirSync(join(root, name), { recursive: true });
+				chmodSync(join(root, name), 0o755);
+			}
+			const child = Bun.spawn(["bun", "src/server.ts"], {
+				cwd: join(import.meta.dir, ".."),
+				env: smokeEnv({
+					PORT: "0",
+					OTTR_OMP_STATS_PORT: "off",
+					OMP_TRACKER_ROOTS: root,
+					OTTR_STATE_DIR: join(root, "state"),
+					OTTR_BACKUP_DIR: join(root, "backup"),
+					OTTR_BOARD_OMP_HOME: join(root, "home"),
+					...(withServerDir && { OTTR_SERVER_DATA_DIR: join(root, "server") }),
+				}),
+				stdout: "pipe",
+				stderr: "ignore",
+				timeout: 15_000,
+				killSignal: "SIGKILL",
+			});
+			try {
+				let stdout = "";
+				const decoder = new TextDecoder();
+				for await (const chunk of child.stdout) {
+					stdout += decoder.decode(chunk, { stream: true });
+					if (stdout.includes("After detached startup")) break;
+				}
+				expect(stdout).toContain("After detached startup");
+				return names.map((name) => statSync(join(root, name)).mode & 0o777);
+			} finally {
+				child.kill();
+				await child.exited;
+				rmSync(root, { recursive: true, force: true });
+			}
+		};
+		expect(await modes(true)).toEqual([
+			0o700, 0o700, 0o700, 0o700, 0o700, 0o755,
+		]);
+		expect(await modes(false)).toEqual(Array(6).fill(0o755));
+	},
+	40_000,
 );

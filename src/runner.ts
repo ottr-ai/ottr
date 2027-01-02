@@ -2764,7 +2764,8 @@ async function startLocalRun(s: RunStart): Promise<RunHandle> {
 	// After every strip: the run's memory binding is the only HINDSIGHT_* env the child
 	// holds (docs/specs/hindsight-bank-binding.md). Null on a mnemopi deployment.
 	if (s.memoryEnv !== null) Object.assign(env, s.memoryEnv.env);
-	if (s.localMerge !== null)
+	// A check and a retro need no GitHub access, so only a merge turn gets the read token.
+	if (s.localMerge !== null && !neutral)
 		Object.assign(env, withoutServerSecrets(o.githubReadEnv));
 	if (s.localMerge !== null) {
 		env.OMP_AUTH_BROKER_URL = o.authBroker!.url;

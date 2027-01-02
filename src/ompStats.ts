@@ -197,12 +197,31 @@ export function mergeOmpStats(stats: OmpStats[]): OmpStats {
 	};
 }
 
+/** Two stores of one row. A partial sum would under-report, so a store without an answer
+ *  leaves the row without one. */
+function joinAnswers(a: OmpStatsAnswer, b: OmpStatsAnswer): OmpStatsAnswer {
+	if (a.stats === null) return a;
+	if (b.stats === null) return b;
+	const notes = [...(a.notes ?? []), ...(b.notes ?? [])];
+	return {
+		stats: mergeOmpStats([a.stats, b.stats]),
+		error: null,
+		...(notes.length > 0 && { notes }),
+	};
+}
+
 /** Builds the report: totals and per-model rows merged across the stores; every source
  *  keeps its own answer either way, so the breakdown shows what each store reported. */
 export function buildOmpStatsReport(
-	sources: OmpStatsSource[],
+	stores: OmpStatsSource[],
 	at: number,
 ): OmpStatsReport {
+	const rows = new Map<string, OmpStatsAnswer>();
+	for (const { name, answer } of stores) {
+		const row = rows.get(name);
+		rows.set(name, row === undefined ? answer : joinAnswers(row, answer));
+	}
+	const sources = [...rows].map(([name, answer]) => ({ name, answer }));
 	const merged = mergeOmpStats(
 		sources.flatMap((s) => (s.answer.stats === null ? [] : [s.answer.stats])),
 	);

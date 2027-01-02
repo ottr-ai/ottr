@@ -694,12 +694,18 @@ if (
 	);
 }
 
-for (const line of closeStateDirs([
-	join(resolve(STATE_DIR), ".tasks"),
-	process.env.OTTR_SERVER_DATA_DIR,
-	process.env.OTTR_BACKUP_DIR,
-]))
-	console.error(`other users can open the state folder ${line}`);
+// Without OTTR_SERVER_DATA_DIR, the state folder can also be the .tasks folder of a project,
+// and the user of that project must pass through it. The home of the board stays open, because
+// merge turns run plugins from it (docs/specs/read-guard.md).
+if (process.env.OTTR_SERVER_DATA_DIR)
+	for (const line of closeStateDirs([
+		join(resolve(STATE_DIR), ".tasks"),
+		process.env.OTTR_SERVER_DATA_DIR,
+		process.env.OTTR_BACKUP_DIR,
+		join(boardOmpHome(), ".omp", "agent"),
+		join(boardOmpHome(), ".config"),
+	]))
+		console.error(`other users can open the state folder ${line}`);
 
 // R5-1 (docs/specs/pinned-origin-url.md): when a worker boundary exists (OTTR_DATA_DIR is
 // the shared volume the workers mount read-write), a local pinned origin under a

@@ -17846,7 +17846,10 @@ describe("package list", () => {
 			copyFileSync(process.execPath, bun);
 			chmodSync(bun, 0o755);
 			// The modes that the boot and the earlier turns of both projects leave.
-			closeStateDirs([join(root, "state"), env.OTTR_BOARD_OMP_HOME]);
+			closeStateDirs([
+				join(root, "state"),
+				join(env.OTTR_BOARD_OMP_HOME, ".omp", "agent"),
+			]);
 			for (const name of ["alpha", "beta"]) {
 				const cwd = join(workspace, name);
 				execFileSync("git", ["init", "-q", cwd], { env: fixtureGitEnv() });

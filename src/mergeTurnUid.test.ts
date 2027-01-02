@@ -601,6 +601,34 @@ identityTest(
 	},
 );
 
+identityTest("a retro run gets no GitHub read token", async () => {
+	const f = fixture();
+	const token = crypto.randomUUID();
+	let launchEnv: Record<string, string | undefined> = {};
+	const child = fakeChild();
+	try {
+		const handle = await startRun({
+			...f.options,
+			localMerge: { ...f.options.localMerge, readOnly: true },
+			tools: "read,grep,glob,report_outcome,propose_task",
+			env: { ...f.options.env, OTTR_RETRO: "1" },
+			githubReadEnv: { GH_TOKEN: token, GH_ENTERPRISE_TOKEN: token },
+			launcher: (_command, _args, options) => {
+				launchEnv = { ...options.env };
+				return child;
+			},
+		});
+		child.emit("close", 0);
+		await handle.done;
+		expect(launchEnv.OTTR_RETRO).toBe("1");
+		expect(launchEnv).not.toHaveProperty("GH_TOKEN");
+		expect(launchEnv).not.toHaveProperty("GH_ENTERPRISE_TOKEN");
+		expect(Object.values(launchEnv)).not.toContain(token);
+	} finally {
+		f.cleanup();
+	}
+});
+
 identityTest(
 	"sequential preparations exclude provider credentials and pin the explicit broker grant",
 	async () => {
