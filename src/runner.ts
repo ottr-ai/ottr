@@ -12,6 +12,7 @@ import {
 	readFileSync,
 	renameSync,
 	statSync,
+	writeFileSync,
 } from "node:fs";
 import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -2597,6 +2598,11 @@ async function startLocalRun(s: RunStart): Promise<RunHandle> {
 	// injected read of a loopback /api URL would otherwise pass the auth wall. The key
 	// names no other overlay's key, so the position after the memory overlay cannot clash.
 	const args = [...s.args, "--config", NO_FETCH_CONFIG];
+	// OTTR-1798: Bun and omp load bunfig.toml and the dotenv files of the launch folder,
+	// and a worker writes o.cwd. Only a merge turn, which runs the branch's own gates,
+	// launches there (docs/specs/merge-turn-uid.md); omp enters it by --cwd otherwise.
+	const neutral = o.localMerge === undefined;
+	if (neutral) args.push("--cwd", o.cwd);
 	// Every local child gets an explicit env so worker credentials never reach a turn (R3-6/D6).
 	const launch: RunLauncher = o.launcher ?? spawn;
 	// The provision guard's untracked scan compares against the rules dir as it
@@ -2689,8 +2695,16 @@ async function startLocalRun(s: RunStart): Promise<RunHandle> {
 	}
 	let child: ChildProcess;
 	try {
+		// omp starts Bun children (the mnemopi embed worker) in the worktree after --cwd. A run
+		// with a pinned tool list has no shell, so no project command needs these files there.
+		// Forward slashes: BUN_OPTIONS splits like a shell line.
+		if (neutral && o.tools) {
+			const bunfig = join(scratch, "bunfig.toml");
+			writeFileSync(bunfig, "");
+			env.BUN_OPTIONS = `"--config=${bunfig.replaceAll("\\", "/")}" --no-env-file`;
+		}
 		child = launch("omp", args, {
-			cwd: o.cwd,
+			cwd: neutral ? scratch : o.cwd,
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
 			env,

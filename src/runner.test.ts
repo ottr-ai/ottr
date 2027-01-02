@@ -3851,9 +3851,8 @@ describe("startRun custom-tool park", () => {
 	async function plantedRun(cwd: string) {
 		const atSpawn: Record<string, boolean> = {};
 		const fake = new FakeOmp(4242);
-		const launcher: RunLauncher = (_c, _a, options) => {
-			for (const rel of PARKED_RELS)
-				atSpawn[rel] = existsSync(join(String(options.cwd), rel));
+		const launcher: RunLauncher = () => {
+			for (const rel of PARKED_RELS) atSpawn[rel] = existsSync(join(cwd, rel));
 			queueMicrotask(() => fake.emit("close", 0));
 			return fake as unknown as ChildProcess;
 		};

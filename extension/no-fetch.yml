@@ -4,5 +4,10 @@
 # container, next to the board's own zero-auth loopback API, so a URL read that
 # injected text steers must not become a lever on that API. Worker and microVM runs
 # keep URL reads: their container cannot reach the loopback API without a credential.
+# images.urls.enabled false: `.omp/config.yml` of the worktree can name an upload command
+# (`images.urls.command`) that omp runs for each image it reads (OTTR-1798).
 fetch:
   enabled: false
+images:
+  urls:
+    enabled: false

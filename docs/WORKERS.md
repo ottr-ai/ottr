@@ -74,6 +74,15 @@ board check, release) read worker-written content, so the server starts them
 with the read tool's URL fetch off (`extension/no-fetch.yml`): an injected
 read of a loopback `/api` URL must not pass the auth wall.
 
+A worker writes the worktree, so the board does not start its own runs in that folder (OTTR-1798).
+Bun and omp load `bunfig.toml` and the dotenv files of the start folder. `startLocalRun`
+(`src/runner.ts`) starts omp in the private scratch folder of the run and gives it the worktree
+with `--cwd`. A run without a shell (checks, retro, scout, sweep) also gets `BUN_OPTIONS`, so that
+a Bun child of omp in the worktree loads none of these files. A run with a shell does not get it,
+because the commands of the project need their own `bunfig.toml`. Merge turns start in the worktree
+(docs/specs/merge-turn-uid.md). `extension/no-fetch.yml` sets `images.urls.enabled` to false,
+because the `.omp/config.yml` of a worktree can name an upload command that omp runs.
+
 Each container keeps at most 30 MB of logs: the `local` log driver keeps 3 files of 10 MB.
 Each container also has a RAM limit. The default is `8g` for the server and for each
 worker, and `4g` for the `board-seed` one-off. The values are estimates. Measure the peak
