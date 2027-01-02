@@ -4620,6 +4620,48 @@ describe("turn schedule", () => {
 		expect(prs).toBe(1);
 	});
 
+	test("a project is checked again when its git files or its store moved, else once per minute", async () => {
+		let checked = 0;
+		const { store, loop } = await setup({
+			refreshRelease: async () => {
+				checked += 1;
+			},
+		});
+		const git = (...args: string[]) =>
+			execFileSync(
+				"git",
+				["-c", "user.name=t", "-c", "user.email=t@t", ...args],
+				{ cwd: store.path, env: fixtureGitEnv() },
+			);
+		git("init", "-q", "-b", "main");
+		let now = Date.now();
+		const checksAfter = async (ms: number) => {
+			now += ms;
+			setSystemTime(new Date(now));
+			const before = checked;
+			for (let i = 0; i < 3; i++) {
+				await loop.schedule();
+				await flushPromises();
+			}
+			return checked - before;
+		};
+		try {
+			expect(await checksAfter(0)).toBe(1);
+			expect(await checksAfter(5_000)).toBe(0);
+			git("commit", "-q", "--allow-empty", "-m", "one");
+			expect(await checksAfter(5_000)).toBe(1);
+			await store.setSettings({ maxParallel: 3 });
+			expect(await checksAfter(1_000)).toBe(0);
+			expect(await checksAfter(5_000)).toBe(1);
+			git("tag", "v1.0.0");
+			expect(await checksAfter(5_000)).toBe(1);
+			expect(await checksAfter(50_000)).toBe(0);
+			expect(await checksAfter(15_000)).toBe(1);
+		} finally {
+			setSystemTime();
+		}
+	});
+
 	test("isClean result lands in dirty; a git failure keeps the old flag", async () => {
 		const { store, projects, loop } = await setup({
 			isClean: async () => true,

@@ -222,3 +222,36 @@ reads once per card or once per alert.
 Non-goals: no new cache, no new trigger, no schema change, no new dependency,
 no change to the rule when an alert appears or goes away, no wording change in
 src/prompts.ts.
+
+## 2027-01-02: one small change costs 0.6 s, not 1.4 s
+
+Facts: a copy of the live stores (11 projects, 6,785 cards, 7,524 turns in the largest
+project), no agents, one card changed every 2.6 s, a CPU profile of the main thread.
+
+| For each change | Before | After |
+|---|---|---|
+| CPU time of the main thread | 1,382 to 1,607 ms | 599 ms |
+| Time until the page gets the frame (median) | 943 to 1,070 ms | 328 ms |
+| SQLite | 839 ms, 1,718 calls | 72 ms, 799 calls |
+| Git processes | 107 | 14 |
+| Size of one frame | 4.07 MB | 3.60 MB |
+
+Rules:
+
+- The two reads that cover all turns (the facts of the board, the open pids) use an
+  index of their own. Without it, SQLite reads past the prompts and reports of each row.
+- `keyLimitedCards` lists each store once. It read one parent card at a time.
+- One frame lists each store once. The count of done cards, the scan for left-over
+  processes and the state of the trending scan use the rows that the frame has read.
+- `uncommittedFiles` and `syncGateLog` stay out of the frame (`docs/specs/slim-state.md`).
+- The flags of a project (`refreshProjectFlags`) are read again at most once in 4 s, and
+  only when a git file of the main checkout or the store moved (`gitStamp`, `flagsFresh`).
+  Without a move, they are read once per minute.
+
+Limits:
+
+- An edited file in a main checkout shows on the page after at most one minute. Git writes
+  no file of its own for an edit.
+- A target branch with a slash in its name moves a folder that `gitStamp` does not read.
+  Then the next write of the store or the minute limit finds the new commit.
+- A git command that failed runs again at the next refresh, so after at most one minute.

@@ -415,6 +415,7 @@ import {
 	type GitAnchor,
 	git,
 	gitAnchor,
+	gitStamp,
 	PUSH_LANDED_BEFORE_ATTEMPT,
 	parseKeptChoices,
 	planKeptFinish,
@@ -950,6 +951,12 @@ const GUARD_NOTICE_MAX = 20;
 // 316 ms median max timer lag. The pool bounds a cycle's burst; the coalescer in
 // createTurnLoop bounds the cycles (one in flight, one queued).
 const REFRESH_PROJECT_CONCURRENCY = 4;
+/** One refresh of a project starts nine git processes, and a busy board schedules several times
+ * in each second: 33 processes per second with 11 projects (2027-01-02). So a project waits this
+ * long between two refreshes, a little less than the 5 s tick, */
+const REFRESH_GAP_MS = 4_000;
+/** and this long while nothing moved (flagsFresh). */
+const REFRESH_QUIET_MS = 60_000;
 
 /** OTTR-763: the unrecorded new commits between the guard's before head and now, with
  * metadata. Empty when either head is unreadable; a HEAD advance the board recorded
@@ -4308,13 +4315,31 @@ export function createTurnLoop(
 		archReview: e.archReview,
 	});
 
+	const refreshes = new WeakMap<TurnProject, { at: number; mark: string }>();
+
+	/** True when the flags of a project need no refresh: the last one is recent, or since then no
+	 * card, no target and no git file (gitStamp) moved. The quiet limit finds edited files. */
+	function flagsFresh(e: TurnProject): boolean {
+		const stamp = gitStamp(e.path);
+		if (stamp === null) return false;
+		const mark = `${stamp} ${e.target} ${e.store.writeMark}`;
+		const last = refreshes.get(e);
+		if (last !== undefined) {
+			const limit = last.mark === mark ? REFRESH_QUIET_MS : REFRESH_GAP_MS;
+			if (Date.now() - last.at < limit) return true;
+		}
+		refreshes.set(e, { at: Date.now(), mark });
+		return false;
+	}
+
 	/** Per-project flag refresh of the schedule tick: dirty, mainUnpushed (only a click on
 	 * Push to origin pushes it, docs/specs/sync-commit-hygiene.md), mainBranch, release/arch-review/PR flags. Resolves when
 	 * the project's flag ops settle; every op keeps its own failure isolation (a failed op
-	 * keeps the last flag, the next tick retries), so the promise never rejects. True when any
+	 * keeps the last flag, the next refresh retries), so the promise never rejects. True when any
 	 * flag changed against the project's last snapshot (OTTR-884): the cycle publishes only on
 	 * that edge, so a quiet board never rebuilds the state from the sweep. */
 	async function refreshProjectFlags(e: TurnProject): Promise<boolean> {
+		if (flagsFresh(e)) return false;
 		const settling: Promise<void>[] = [];
 		settling.push(
 			ops
@@ -4323,11 +4348,11 @@ export function createTurnLoop(
 					e.dirty = !clean;
 				})
 				.catch(() => {
-					// git failed (e.g. the folder vanished): keep the last dirty flag; the next tick retries.
+					// git failed (e.g. the folder vanished): keep the last dirty flag; the next refresh retries.
 				}),
 		);
 		// OTTR-506: the merge hold's git fact, refreshed like the dirty flag — a failed
-		// check keeps the last value and the next tick retries.
+		// check keeps the last value and the next refresh retries.
 		const branch =
 			e.target?.startsWith("origin/") === true
 				? (e.target?.slice("origin/".length) ?? null)
@@ -4340,11 +4365,11 @@ export function createTurnLoop(
 						e.mainUnpushed = unpushed;
 					})
 					.catch(() => {
-						// git failed: keep the last mainUnpushed flag; the next tick retries.
+						// git failed: keep the last mainUnpushed flag; the next refresh retries.
 					}),
 			);
 		// OTTR-531: the off-default finding's git fact, refreshed like the dirty flag —
-		// a failed check keeps the last mainBranch; the next tick retries.
+		// a failed check keeps the last mainBranch; the next refresh retries.
 		settling.push(
 			ops
 				.checkedOutBranch(e.path)
@@ -4352,22 +4377,22 @@ export function createTurnLoop(
 					e.mainBranch = b;
 				})
 				.catch(() => {
-					// git failed: keep the last mainBranch; the next tick retries.
+					// git failed: keep the last mainBranch; the next refresh retries.
 				}),
 		);
 		// OTTR-768: the rules gate's git fact — does the target track AGENTS.md? A failed
-		// check keeps the last targetRules flag; the next tick retries (like mainBranch).
+		// check keeps the last targetRules flag; the next refresh retries (like mainBranch).
 		settling.push(
 			(ops.targetTracksRules ?? targetTracksRules)(e.path, e.target)
 				.then((tracks) => {
 					e.targetRules = tracks;
 				})
 				.catch(() => {
-					// git failed: keep the last targetRules flag; the next tick retries.
+					// git failed: keep the last targetRules flag; the next refresh retries.
 				}),
 		);
 		// The release/arch-review readers stamp no flag this loop owns: swallow their failure
-		// so the cycle's await never rejects (the next tick retries them like the flags).
+		// so the cycle's await never rejects (the next refresh retries them like the flags).
 		settling.push(ops.refreshRelease(e).catch(() => {}));
 		settling.push(ops.refreshArchReview(e).catch(() => {}));
 		void ops.refreshOpenPrs?.(e);

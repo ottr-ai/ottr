@@ -6154,6 +6154,30 @@ export async function checkedOutBranch(
 		: null;
 }
 
+/** The stats of the files that git writes when HEAD, the index, a branch or a tag of a main
+ * checkout moves. An edited file moves none of them. Null when they cannot be read. */
+export function gitStamp(mainPath: string): string | null {
+	try {
+		const stamps = [
+			"HEAD",
+			"index",
+			"logs/HEAD",
+			"packed-refs",
+			"refs/heads",
+			"refs/remotes/origin",
+			"refs/tags",
+		].map((name) => {
+			const st = lstatSync(path.join(mainPath, ".git", name), {
+				throwIfNoEntry: false,
+			});
+			return st === undefined ? "" : `${st.ino}:${st.mtimeMs}`;
+		});
+		return stamps[0] === "" ? null : stamps.join(" ");
+	} catch {
+		return null;
+	}
+}
+
 /** True when the main checkout's target already contains sha (AGEN-24: the approving turn
  * merged by itself and removed the worktree; the settle then finishes instead of parking again). */
 export async function targetContains(
