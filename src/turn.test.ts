@@ -18213,6 +18213,47 @@ describe("turn ownership, cap and settle regressions", () => {
 		expect((await store.getTask(t3.id))!.state).not.toBe("queued");
 	});
 
+	test.each([
+		["the ready merge of the later project takes the only free slot", 1],
+		["with room for both, the new work of the first project starts too", 2],
+	])("%s", async (_name, cap) => {
+		const first = await freshStore();
+		const later = await freshStore();
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([
+				[first.name, fakeProject(first)],
+				[later.name, fakeProject(later)],
+			]),
+			fakeOps(record, {
+				maxTotalRuns: () => cap,
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.withResolvers<RunResult>().promise,
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		const work = await first.createTask("new work");
+		const merge = await later.createTask("finished work");
+		await later.updateTask(merge.id, {
+			stage: "merging",
+			worktree: "wt-m",
+			branch: "ott/m",
+		});
+		await loop.schedule();
+		await flushPromises();
+		expect((await later.getTask(merge.id))!.state).toBe("running");
+		expect((await first.getTask(work.id))!.state).toBe(
+			cap === 1 ? "queued" : "running",
+		);
+		expect(record.runs).toHaveLength(cap);
+	});
+
 	test("a full cap still refreshes every project flag", async () => {
 		const { store, record, projects, loop } = await setup({
 			maxTotalRuns: () => 0,
