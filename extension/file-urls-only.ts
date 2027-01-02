@@ -13,10 +13,14 @@ export function refusedScheme(toolName: string, input: object) {
 		// grep's pattern is a regex to search for, never a place to open.
 		if (toolName === "grep" && key === "pattern") continue;
 		// omp takes lists, quotes and `scheme:/`, so look at every position. One letter is a drive.
+		// After this check omp decodes a JSON list, and glob puts `/` between path and pattern:
+		// so undo `\u003a`, and take a scheme at the end of an entry as one too.
 		for (const text of [value].flat())
-			for (const [, scheme] of String(text).matchAll(
-				/([a-z][a-z0-9+.-]+):[\\/]/gi,
-			))
+			for (const [, scheme] of String(text)
+				.replace(/\\u([0-9a-f]{4})/gi, (_, hex) =>
+					String.fromCharCode(Number.parseInt(hex, 16)),
+				)
+				.matchAll(/([a-z][a-z0-9+.-]+):\s*(?:[\\/;]|$)/gi))
 				if (!ALLOWED.has(scheme!.toLowerCase())) return scheme;
 	}
 	return undefined;

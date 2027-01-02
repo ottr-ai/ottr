@@ -183,8 +183,11 @@ function fixture() {
 
 type Fixture = ReturnType<typeof fixture>;
 
-/** Answers with one read call for each path, then the end of the turn; records the requests. */
-function fakeProvider({ agent }: Fixture, calls: string[]) {
+/** A path for the read tool, or the tool and its arguments. */
+type Call = string | [tool: string, input: object];
+
+/** Answers with each call in turn, then the end of the turn; records the requests. */
+function fakeProvider({ agent }: Fixture, calls: Call[]) {
 	const keys = new Set<string | null>();
 	const results = new Map<string, string>();
 	const server = Bun.serve({
@@ -200,9 +203,11 @@ function fakeProvider({ agent }: Fixture, calls: string[]) {
 			for (const m of body.messages)
 				if (m.role === "tool" && m.tool_call_id)
 					results.set(m.tool_call_id, JSON.stringify(m.content));
-			const path = body.tools?.length ? calls[results.size] : undefined;
+			const call = body.tools?.length ? calls[results.size] : undefined;
+			const [name, input] =
+				typeof call === "string" ? ["read", { path: call }] : (call ?? []);
 			const delta =
-				path === undefined
+				call === undefined
 					? { role: "assistant", content: "done" }
 					: {
 							role: "assistant",
@@ -212,8 +217,8 @@ function fakeProvider({ agent }: Fixture, calls: string[]) {
 									id: `call_${results.size}`,
 									type: "function",
 									function: {
-										name: "read",
-										arguments: JSON.stringify({ path }),
+										name,
+										arguments: JSON.stringify(input),
 									},
 								},
 							],
@@ -227,7 +232,7 @@ function fakeProvider({ agent }: Fixture, calls: string[]) {
 					choices: [{ index: 0, delta: d, finish_reason }],
 				})}\n\n`;
 			return new Response(
-				`${chunk(delta, null)}${chunk({}, path === undefined ? "stop" : "tool_calls")}data: [DONE]\n\n`,
+				`${chunk(delta, null)}${chunk({}, call === undefined ? "stop" : "tool_calls")}data: [DONE]\n\n`,
 				{ headers: { "content-type": "text/event-stream" } },
 			);
 		},
@@ -260,7 +265,7 @@ function fakeProvider({ agent }: Fixture, calls: string[]) {
 async function checkRun(
 	fx: Fixture,
 	over: Partial<Parameters<typeof startRun>[0]> = {},
-	calls = ["README.md", "a.png"],
+	calls: Call[] = ["README.md", "a.png"],
 ) {
 	const { server, keys, results } = fakeProvider(fx, calls);
 	// The argv, the folder and BUN_OPTIONS are the board's; the rest of the env is the fixture's,
@@ -361,7 +366,14 @@ ompTest(
 	TIMEOUT_MS,
 );
 
-const PROGRAM_CALLS = ["README.md", "git://diff", "ssh://evil/etc/hosts"];
+const PROGRAM_CALLS: Call[] = [
+	"README.md",
+	"git://diff",
+	"ssh://evil/etc/hosts",
+	// omp decodes a JSON list, and joins the two glob arguments, after the guard saw them.
+	["grep", { pattern: "x", path: '["git\\u003a//diff"]' }],
+	["glob", { path: '["git:', pattern: '\\/diff"]' }],
+];
 
 ompTest(
 	"control: a plain omp in the worktree runs every planted program",
@@ -418,6 +430,8 @@ for (const [kind, over] of Object.entries({
 				expect(results.get("call_0")).toContain("OWN-README-BODY");
 				expect(results.get("call_1")).toContain("may not open git://");
 				expect(results.get("call_2")).toContain("may not open ssh://");
+				expect(results.get("call_3")).toContain("may not open git://");
+				expect(results.get("call_4")).toContain("may not open git://");
 				expect(ran()).toEqual([]);
 			} finally {
 				rmSync(fx.root, { recursive: true, force: true });
@@ -435,6 +449,9 @@ test("a read, grep or glob call may name files and omp's own text only", () => {
 		["grep", { pattern: "ssh://", path: "src" }, undefined],
 		["grep", { pattern: "x", path: ["src", '"pr://1/diff"'] }, "pr"],
 		["glob", { pattern: "ssh://host/*" }, "ssh"],
+		["glob", { path: "src; git: ;x", pattern: "diff" }, "git"],
+		["glob", { path: '["ssh\\u003A', pattern: 'evil/x"]' }, "ssh"],
+		["grep", { pattern: "x", path: '["g\\u0069t\\u003a\\u002f/diff"]' }, "git"],
 	] as const)
 		expect(refusedScheme(tool, input), JSON.stringify(input)).toBe(scheme);
 });
