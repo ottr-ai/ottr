@@ -469,9 +469,9 @@ and title dedupe keys stable:
   worktree — the worktree stays on disk for the operator (the sweep's unsaved
   check refuses to remove what it cannot prove empty) and the kept tree is
   named in the details.
-- `blocked`: the lead stays `backlog`/`idle`; its details gain
+- `blocked`: the lead keeps its stage; its details gain
   `Validated by validation run #<card id> on <YYYY-MM-DD>: still blocked —
-  <evidence>`.
+  <evidence>`. A waiting lead also asks the user (`lead-waits-validation.md`).
 - `deployment`: the lead stays `backlog`/`idle` and joins the review's
   question flow: an open question card gains one question in its `asked`
   (`<question> (card #<lead id>)`, the same three options as the filing pass,
@@ -527,7 +527,8 @@ whose newest recorded outcome is `blocked` reset: the scan reads the
 review's validation cards newest first (createdAt desc, ties by id) and
 takes the first parsed result per lead from each card's stored findings; a
 lead whose newest outcome is `confirmed`, `refuted`, or `deployment` keeps
-its validation. Each reset lead loses the settle's newest marker segment
+its validation, and so does a lead with an open question or the user's answer.
+Each reset lead loses the settle's newest marker segment
 from its details — from the last
 `\nValidated by validation run #<run id>` through the next
 `\nValidated by ` occurrence or the end of the string, trimmed, `null` when

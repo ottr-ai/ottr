@@ -8240,6 +8240,10 @@ a.lineage-row:hover .lineage-title {
 	gap: 8px;
 	margin-top: 14px;
 }
+/* The flex rule above beats the hidden attribute. */
+.ask-actions[hidden] {
+	display: none;
+}
 .ask-custom {
 	display: flex;
 	align-items: center;

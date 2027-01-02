@@ -18,6 +18,7 @@ import {
 import {
 	applyCheckVerdicts,
 	archReviewView,
+	blockedLeadQuestion,
 	blockerCitations,
 	blockingReview,
 	type CheckVerdict,
@@ -5712,6 +5713,17 @@ describe("pickRunnable code scanning cards", () => {
 			),
 		).toEqual([]);
 	});
+});
+
+test("a blocked lead asks the Open check line, else the first 400 characters (OTTR-1797)", async () => {
+	await fc.assert(
+		fc.property(fc.string({ maxLength: 900, size: "max" }), (text) => {
+			fc.pre(!text.includes("Open check:"));
+			expect(blockedLeadQuestion(text)).toBe(text.slice(0, 400).trim());
+			const named = `${text}\nOpen check: Is it public?\n${text}`;
+			expect(blockedLeadQuestion(named)).toBe("Is it public?");
+		}),
+	);
 });
 
 describe("leadBlocker", () => {

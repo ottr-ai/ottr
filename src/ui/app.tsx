@@ -10364,8 +10364,11 @@ function AskPanel({
 	changed,
 	onOpenDiff,
 	onSend,
+	approve,
 }: {
 	asked: AskQuestion[];
+	/** False on a lead's own question: "Approve" is none of its answers. */
+	approve: boolean;
 	/** The task's project: the server draft lives under its task routes. */
 	project: string;
 	/** Draft key: unsent answers survive closing the drawer, a page reload and a device change. */
@@ -10516,7 +10519,7 @@ function AskPanel({
 					}}
 				/>
 			))}
-			<div className="ask-actions">
+			<div className="ask-actions" hidden={!approve && asked.length === 1}>
 				<button
 					type="button"
 					className="ask-send"
@@ -12139,6 +12142,7 @@ function DrawerAskPanel(p: {
 					    action item, so it sits right below the lineage, before the file lists. */}
 			{task.asked !== null && task.state === "needs_you" && (
 				<AskPanel
+					approve={task.waitsValidation !== true}
 					asked={task.asked}
 					project={task.project}
 					taskId={task.id}
@@ -14447,6 +14451,8 @@ function ReplyComposer(p: {
 		act,
 		setViewing,
 	} = p;
+	// A lead with its own question takes no turn, so it gets no New session and no Resume.
+	const stopped = task.state === "needs_you" && task.waitsValidation !== true;
 	// The docked band folds under a Reply head at every width. Phones start folded to one
 	// reply field, so the report keeps the screen; desktop starts open.
 	const [replyOpen, setReplyOpen] = useState(
@@ -14527,7 +14533,7 @@ function ReplyComposer(p: {
 				secondary={
 					<>
 						{/* Both act on a stopped turn; the waiting supervisor has none. */}
-						{!proposal && task.state === "needs_you" && (
+						{!proposal && stopped && (
 							<BusyButton
 								title="Start a fresh omp session in the same worktree; the broken one is abandoned (its files stay in .tasks/sessions)"
 								run={async () =>
@@ -14552,7 +14558,7 @@ function ReplyComposer(p: {
 										    needs_you, not cancelled); the composer keeps the button only
 										    when the panel is hidden, so a proposal never offers Accept
 										    twice. */}
-						{(!proposal || cancelled) && task.state === "needs_you" && (
+						{(!proposal || cancelled) && stopped && (
 							<BusyButton
 								title={
 									editOpen
@@ -15071,6 +15077,8 @@ function DrawerActions(p: {
 	// a work turn, so its drawer collapses to Cancel plus Validate now: no park,
 	// no merge override, no refile, no re-run.
 	const waiting = task.waitsValidation === true && !cancelled;
+	// A lead that asks its own question takes no run before the answer (OTTR-1797).
+	const runnable = waiting && task.state !== "needs_you" && !deploymentLead;
 	const reviewId = task.followUpOf;
 	const [validateError, setValidateError] = useState<string | null>(null);
 	// A new card's drawer starts without the previous card's validate error
@@ -15227,7 +15235,7 @@ function DrawerActions(p: {
 				    card and waits: one run at a time, no double-filing. A
 				    deployment-fact lead takes no run at all, so it gets no button —
 				    its question card asks the user directly. */}
-				{waiting && !deploymentLead && (
+				{runnable && (
 					<BusyButton
 						title={
 							openValidationRun !== null
@@ -15304,7 +15312,7 @@ function DrawerActions(p: {
 				</p>
 			)}
 			{/* Waiting lead hints stay under the actions, before the last result. */}
-			{waiting && reviewId !== null && !deploymentLead && (
+			{runnable && reviewId !== null && (
 				<p className="hint lead-validation-hint">
 					The review{" "}
 					<a

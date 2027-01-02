@@ -55,6 +55,7 @@ import {
 	LEAD_QUESTIONS_PROMPT_PREFIX,
 	LEAD_UNSURE_OPTION,
 	type LeadValidationOutcome,
+	leadAnswered,
 	leadBlocker,
 	leadValidationOutcome,
 	legacyLeadWaits,
@@ -3671,8 +3672,7 @@ export class ProjectStore {
 		lead: ListedTask,
 		result: LeadValidationOutcome | undefined,
 	): Promise<AskQuestion | null> {
-		if (lead.prompt.includes("\nThe user answered the review's question"))
-			return null;
+		if (leadAnswered(lead.prompt)) return null;
 		const details =
 			result === undefined
 				? ((await this.getTask(lead.id))?.details ?? null)

@@ -230,6 +230,7 @@ import type { DepProject, WorkCheckVerdict } from "./scheduler.ts";
 import {
 	applyCheckVerdicts,
 	badDep,
+	blockedLeadQuestion,
 	checkModelWarning,
 	checkRoleFor,
 	checkRoutingNote,
@@ -248,7 +249,10 @@ import {
 	LEAD_NOT_APPLY_OPTION,
 	LEAD_QUESTIONS_PROMPT_PREFIX,
 	LEAD_UNSURE_OPTION,
+	LEAD_VALIDATE_AGAIN_OPTION,
 	lastReviewBase,
+	leadAnswered,
+	leadAwaitsAnswer,
 	leadBlocker,
 	leadValidationOutcome,
 	leadValidationStartRefusal,
@@ -14465,9 +14469,30 @@ Do not push: the server pushes with its stored credentials.`;
 					details: `${full.details ?? ""}\nValidated by #${st.id} on ${date}: confirmed.${evidence === "" ? "" : ` ${evidence}`}`,
 				});
 			} else if (result.outcome === "blocked") {
-				await st.store.updateTask(lead.id, {
-					validatedAt: now,
-					details: `${full.details ?? ""}\nValidated by validation run #${st.id} on ${date}: still blocked — ${result.evidence}`,
+				// OTTR-1797: a second run gives the same result, so a waiting lead asks
+				// the user on its own row. The fresh row keeps a cancel that landed.
+				await st.store.transaction(async () => {
+					const live = await st.store.getTask(lead.id);
+					if (live === null || live.cancelledAt !== null) return;
+					const question =
+						blockedLeadQuestion(result.evidence) ||
+						`Does the risk in "${live.title ?? live.id}" apply to this deployment?`;
+					const options = [
+						LEAD_APPLIES_OPTION,
+						LEAD_NOT_APPLY_OPTION,
+						LEAD_VALIDATE_AGAIN_OPTION,
+					].map((label) => ({ label }));
+					await st.store.updateTask(lead.id, {
+						validatedAt: now,
+						details: `${live.details ?? ""}\nValidated by validation run #${st.id} on ${date}: still blocked — ${result.evidence}`,
+						...(live.waitsValidation && {
+							state: "needs_you" as const,
+							queuedAt: null,
+							asked: askQuestions({ questions: [{ question, options }] }),
+							needsReason:
+								"Wants your answer: 1 question about the review's needs-validation leads",
+						}),
+					});
 				});
 			} else {
 				await st.store.updateTask(lead.id, {
@@ -14637,7 +14662,10 @@ Do not push: the server pushes with its stored credentials.`;
 				t.cancelledAt !== null ||
 				t.validatedAt === null ||
 				t.validatedAt >= before ||
-				leadBlocker(t.prompt).kind !== "sandbox"
+				leadBlocker(t.prompt).kind !== "sandbox" ||
+				// OTTR-1797: an open question and the user's answer keep the result.
+				leadAwaitsAnswer(t) ||
+				leadAnswered(t.prompt)
 			)
 				continue;
 			const full = await store.getTask(t.id);

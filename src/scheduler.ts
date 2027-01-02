@@ -2077,6 +2077,29 @@ export const WORK_CHECK_ASK_CANCEL = "Cancel";
 export const LEAD_APPLIES_OPTION = "Applies";
 export const LEAD_NOT_APPLY_OPTION = "Does not apply";
 export const LEAD_UNSURE_OPTION = "Not sure";
+/** The third answer on a blocked lead that asks its own question (OTTR-1797). */
+export const LEAD_VALIDATE_AGAIN_OPTION = "Validate again";
+
+/** The question a blocked lead asks: the evidence's `Open check:` line, else its first
+ * 400 characters. Pure. */
+export function blockedLeadQuestion(evidence: string): string {
+	const line = /^[^\S\n]*Open check: (.+)$/m.exec(evidence)?.[1]?.trim();
+	return line || evidence.slice(0, 400).trim();
+}
+
+/** A blocked lead that asks the user on its own row (OTTR-1797). No run and no work
+ * turn takes it before the answer (docs/specs/lead-waits-validation.md). Pure. */
+export function leadAwaitsAnswer(
+	t: Pick<Task, "waitsValidation" | "state" | "asked">,
+): boolean {
+	return t.waitsValidation && t.state === "needs_you" && t.asked !== null;
+}
+
+/** The reply route writes the user's decision on a lead into its prompt. Pure. */
+export function leadAnswered(prompt: string): boolean {
+	return prompt.includes("\nThe user answered the review's question");
+}
+
 /** The labels the first question cards shipped with, still matched by the reply
  * route so stored `asked` keeps working. */
 export const LEAD_APPLIES_OPTION_LEGACY = "Yes, the risk applies";
@@ -2366,8 +2389,7 @@ export function legacyLeadWaits(
 	newestFindingOutcome: LeadFindingOutcome | null,
 ): boolean {
 	if (!prompt.startsWith("Needs validation")) return false;
-	if (prompt.includes("\nThe user answered the review's question"))
-		return false;
+	if (leadAnswered(prompt)) return false;
 	const outcome =
 		newestFindingOutcome ?? leadValidationOutcome(details ?? null);
 	if (outcome === "confirmed" || outcome === "refuted") return false;

@@ -428,7 +428,9 @@ import {
 	LEAD_NOT_APPLY_OPTION_LEGACY,
 	LEAD_QUESTIONS_PROMPT_PREFIX,
 	LEAD_UNSURE_OPTION,
+	LEAD_VALIDATE_AGAIN_OPTION,
 	lastReviewBase,
+	leadAwaitsAnswer,
 	leadBlocker,
 	leadValidationOutcome,
 	leadValidationStartRefusal,
@@ -3139,6 +3141,11 @@ const savedDirFiles = (
 
 /** What an answer to a needs-validation lead can say; both refusal texts name it. */
 const LEAD_ANSWER_LABELS = `the answers are "${LEAD_APPLIES_OPTION}", "${LEAD_NOT_APPLY_OPTION}" and "${LEAD_UNSURE_OPTION}"`;
+/** A lead answer's pick, ready to match an option label: case and one trailing
+ * period are ignored (OTTR-1130). Pure. */
+const leadPick = (answer: string): string =>
+	askAnswerParts(answer).pick.trim().replace(/\.$/, "").toLowerCase();
+const LEAD_WAITS_FOR_ANSWER = "this lead waits for your answer to its question";
 
 export async function createApp(deps: AppDeps) {
 	const { gh, latestReleaseOf, githubAppFetch, rerunFetch } =
@@ -11636,6 +11643,9 @@ export async function createApp(deps: AppDeps) {
 				{ error: "only needs-you tasks can restart their session" },
 				409,
 			);
+		// OTTR-1797: a lead with an open question never starts a work turn.
+		if (leadAwaitsAnswer(task))
+			return json({ error: LEAD_WAITS_FOR_ANSWER }, 409);
 		if (task.sessionId === null)
 			return json({ error: "task has no session to restart" }, 409);
 		// A feedback park's blocks ride into the fresh session like the CI requeue's
@@ -14784,6 +14794,8 @@ export async function createApp(deps: AppDeps) {
 		// review must be validatable (the review path's refusal text), and an open
 		// validation run in the project refuses before the filing.
 		if (isLead(task) && task.waitsValidation === true) {
+			if (leadAwaitsAnswer(task))
+				return json({ error: LEAD_WAITS_FOR_ANSWER }, 409);
 			if (task.followUpOf === null)
 				return json({ error: "the lead does not name a review" }, 409);
 			// A deployment result requires the review's question flow. Only
@@ -16225,10 +16237,7 @@ export async function createApp(deps: AppDeps) {
 		const leadAnswerVerdict = (
 			answer: string,
 		): "applies" | "not-apply" | "unsure" | null => {
-			const label = askAnswerParts(answer)
-				.pick.trim()
-				.replace(/\.$/, "")
-				.toLowerCase();
+			const label = leadPick(answer);
 			if (label === appliesLabel || label === legacyAppliesLabel)
 				return "applies";
 			if (label === notApplyLabel || label === legacyNotApplyLabel)
@@ -16397,6 +16406,57 @@ export async function createApp(deps: AppDeps) {
 		}
 		await deps.schedule();
 		return taskResponse(e, task.id);
+	}
+	/** A reply on a blocked lead that asks the user on its own row (OTTR-1797,
+	 * docs/specs/lead-waits-validation.md): one transaction on the fresh row, and a
+	 * card that changed answers 409. Null: any other card. */
+	async function blockedLeadReply(
+		e: Entry,
+		task: Task,
+		trimmed: string,
+		hasImages: boolean,
+	): Promise<Response | null> {
+		const question = task.asked?.[0]?.question;
+		if (!leadAwaitsAnswer(task) || question === undefined) return null;
+		if (hasImages)
+			return json({ error: "answer this question with text only" }, 400);
+		const marker = askAnswerLine(question, "");
+		const answer = trimmed.startsWith(marker)
+			? trimmed.slice(marker.length)
+			: trimmed;
+		const pick = leadPick(answer);
+		const note = `The user answered the review's question: ${answer}`;
+		const details = `${task.details ?? ""}\n\n${note}`;
+		const now = Date.now();
+		const queued: TaskPatch = {
+			stage: "todo",
+			state: "queued",
+			queuedAt: now,
+			asked: null,
+			needsReason: null,
+		};
+		await updateSnapshot(
+			e,
+			task,
+			pick === LEAD_APPLIES_OPTION.toLowerCase()
+				? {
+						...queued,
+						waitsValidation: false,
+						prompt: `${task.prompt}\n\n${note}`,
+					}
+				: pick === LEAD_NOT_APPLY_OPTION.toLowerCase()
+					? {
+							cancelledAt: now,
+							state: "idle",
+							asked: null,
+							needsReason: `Cancelled by the user's answer to the review's question: ${answer}`,
+						}
+					: pick === LEAD_VALIDATE_AGAIN_OPTION.toLowerCase()
+						? { ...queued, validatedAt: null, details }
+						: { details },
+		);
+		await deps.schedule();
+		return await taskResponse(e, task.id);
 	}
 	/** A reply to a stale-turn ask (OTTR-1261, docs/specs/stale-turn-recovery.md):
 	 * the drawer sends `For "<question>": <answer>` with one of the three options
@@ -16573,6 +16633,8 @@ export async function createApp(deps: AppDeps) {
 		// question, each applied to its lead card, and the card lands Done here.
 		const leadAsk = await reviewLeadAskReply(e, task, trimmed);
 		if (leadAsk !== null) return leadAsk;
+		const blocked = await blockedLeadReply(e, task, trimmed, images.length > 0);
+		if (blocked !== null) return blocked;
 		// A stale-turn ask (OTTR-1261) answers through its three options while the
 		// process is alive; free text is refused there, and a dead process falls
 		// through to the plain resume below.

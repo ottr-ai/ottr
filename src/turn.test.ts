@@ -3779,6 +3779,8 @@ async function steerFixture(
 		},
 		steer: post("steer"),
 		reply: post("reply"),
+		validate: post("validate"),
+		restart: post("restart-session"),
 	};
 }
 
@@ -47574,6 +47576,122 @@ describe("stored review findings", () => {
 			(await store.listTasks()).filter((t) => t.kind === "validation"),
 		).toHaveLength(0);
 		expect(await store.listTurns(waiting.id)).toHaveLength(0);
+	});
+
+	// ---- OTTR-1797: a blocked lead asks the user on its own row ----
+
+	/** Waiting leads the real settle parked, one blocked result per evidence text. */
+	const parkedLeads = async (...evidence: string[]) => {
+		const s = await validationCase(baseRecord());
+		const review = await doneReview(s.store, "blocked asks");
+		const ids: string[] = [];
+		for (const i of evidence.keys()) {
+			const prompt = `Needs validation: lead ${i}\nBlocker: sandbox run: x`;
+			ids.push((await waitingLead(s.store, review.id, prompt)).id);
+		}
+		const entry = entryOf(s.projects, s.store);
+		const run = await s.loop.filePendingValidationRun(entry);
+		if ("error" in run) throw new Error(run.error);
+		s.batches.push(
+			ids.map((id, i) =>
+				mkFinding(`Validation: #${id} blocked\n${evidence[i]}`),
+			),
+		);
+		await s.loop.runTurn(s.store.name, run.id);
+		await settled(s.store, run.id);
+		const read = async (i: number) => (await s.store.getTask(ids[i]!))!;
+		return { ...s, entry, review, ids, read };
+	};
+
+	test("the settle parks each blocked lead, each answer acts, and no run takes an open or answered lead (OTTR-1797)", async () => {
+		const long = "no route ".repeat(60);
+		const { store, projects, loop, entry, review, ids, read } =
+			await parkedLeads("a\n  Open check: Is it public?\nb", long, "c", "d");
+		const first = await read(0);
+		expect([first.stage, first.state]).toEqual(["todo", "needs_you"]);
+		expect(first.asked?.[0]).toMatchObject({
+			question: "Is it public?",
+			options: ["Applies", "Does not apply", "Validate again"].map((label) => ({
+				label,
+			})),
+		});
+		expect((await read(1)).asked?.[0]?.question).toBe(
+			long.slice(0, 400).trim(),
+		);
+		const app = await steerFixture(projects);
+		try {
+			const answers = [
+				"Applies\nNote: yes",
+				"Does not apply.",
+				"Validate again",
+			];
+			for (const [i, text] of [...answers, "ask me later"].entries())
+				expect((await app.reply(store.name, ids[i]!, { text })).status).toBe(
+					200,
+				);
+			const rows = [await read(0), await read(1), await read(2), await read(3)];
+			expect(
+				rows.map((l) => [
+					l.state,
+					l.waitsValidation,
+					l.asked?.length ?? 0,
+					l.validatedAt !== null,
+					l.cancelledAt !== null,
+				]),
+			).toEqual([
+				["queued", false, 0, true, false],
+				["idle", true, 0, true, true],
+				["queued", true, 0, false, false],
+				["needs_you", true, 1, true, false],
+			]);
+			expect(rows[0]!.prompt).toContain("question: Applies\nNote: yes");
+			expect(rows[1]!.needsReason).toContain("Does not apply.");
+			expect(rows[3]!.details).toContain("ask me later");
+
+			await store.updateTask(ids[3]!, { sessionId: "sess" });
+			for (const action of [app.validate, app.restart]) {
+				const res = await action(store.name, ids[3]!, {});
+				expect([res.status, await res.json()]).toEqual([
+					409,
+					{ error: "this lead waits for your answer to its question" },
+				]);
+			}
+			// The answer holds after the operator parks the applied lead.
+			await store.updateTask(ids[0]!, { stage: "backlog", state: "idle" });
+			const redo = await loop.filePendingValidationRun(entry, review.id, true, {
+				before: Date.now() + 1,
+			});
+			if ("error" in redo) throw new Error(redo.error);
+			const batch = (await store.getTask(redo.id))!.prompt;
+			expect(ids.filter((id) => batch.includes(`id="#${id}"`))).toEqual([
+				ids[2]!,
+			]);
+		} finally {
+			await app.close();
+		}
+	});
+
+	test("a reply to a parked lead that changed meanwhile answers 409 (OTTR-1797)", async () => {
+		const { store, projects, ids, read } = await parkedLeads("a");
+		const app = await steerFixture(projects);
+		try {
+			const transaction = store.transaction.bind(store);
+			store.transaction = async <T>(work: () => T | Promise<T>) => {
+				store.transaction = transaction;
+				await store.updateTask(ids[0]!, { details: "another writer" });
+				return await transaction(work);
+			};
+			const res = await app.reply(store.name, ids[0]!, { text: "Applies" });
+			expect([res.status, (await read(0)).waitsValidation]).toEqual([
+				409,
+				true,
+			]);
+			expect(await res.json()).toMatchObject({
+				error: "card changed since it was loaded",
+			});
+		} finally {
+			await app.close();
+		}
 	});
 
 	// ---- OTTR-1128: a lead never runs as a work turn and never holds its review ----

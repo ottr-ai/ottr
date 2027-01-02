@@ -194,9 +194,31 @@ Acceptance:
 - UI proof includes a screenshot of the lead and its open question.
 - `bun run check` and `bun test` both exit 0.
 
+## A blocked result asks the user (OTTR-1797)
+
+A second run of the same sandbox gives the same result.
+The settle writes a waiting lead with a `blocked` result on its fresh row:
+state `needs_you`, `validatedAt` set, and one question in `asked`.
+The question is the evidence's `Open check:` line, else its first 400 characters.
+
+The reply route applies the answer in one transaction. A changed card answers 409.
+
+- "Applies": todo and queued, no wait marker, the answer with its note in the prompt.
+- "Does not apply": cancel with the answer as the reason.
+- "Validate again": clear `validatedAt` and the question, back to the waiting form.
+- Any other text: append it to the details and keep the question. A picture answers 400.
+
+No run meets an open question: `validatedAt` keeps the lead out of each batch,
+"Validate blocked leads again" skips it, and "Validate now" and "New session" answer 409.
+No reset takes a lead whose prompt holds the user's answer.
+A lead without the wait marker records the result only.
+The deployment question flow does not change.
+
 ## UI (src/ui/app.tsx)
 
-For a waiting lead the drawer renders:
+A lead with its own question shows the ask panel and the reply box.
+It shows no "Validate now", no run hint, no "Approve", no "Resume" and no "New session".
+For each other waiting lead the drawer renders:
 
 - a sandbox-blocker lead: exactly two actions, "Cancel task" (existing) and
   "Validate now" (new, posts the lead validate route). "Validate now" is

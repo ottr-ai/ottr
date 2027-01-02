@@ -5883,6 +5883,22 @@ describe("Waiting lead drawer actions", () => {
 		}
 	});
 
+	test("a lead with its own question offers no run, Resume or new session (OTTR-1797)", async () => {
+		const question = { question: "Is it public?", options: [], text: true };
+		const { container, close } = await mountLead(
+			leadCard({ state: "needs_you", asked: [question] }),
+		);
+		try {
+			expect(container.textContent).toContain("Is it public?");
+			for (const gone of ["Validate now", "Resume", "New session"])
+				expect(container.textContent).not.toContain(gone);
+			const actions = container.querySelector<HTMLElement>(".ask-actions");
+			expect(actions?.hidden).toBe(true);
+		} finally {
+			await close();
+		}
+	});
+
 	test("the review hint and last result follow the actions before Meta", async () => {
 		const { container, close } = await mountLead(leadCard());
 		const win = new Window({ url: "http://localhost/" });
