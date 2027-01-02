@@ -264,6 +264,7 @@ import {
 	parseCheckVerdicts,
 	parseWorkCheck,
 	pendingSandboxLead,
+	personMessage,
 	pickLowPriority,
 	pickRunnable,
 	plainMerge,
@@ -1899,10 +1900,11 @@ const MAX_SHOT_CANDIDATES = 8;
 // the dispatch reads never fails the 400 on a different measure.
 const CLONE_FILES_MAX_BYTES = 4_000_000;
 /** OTTR-1622: card keys ("project/id") whose turn is settling the steer window — from
- * settleSteered's read of the queued steer to the settle's final card write. The steer
- * route refuses these keys inside its store transaction (applySteer): in the window no
- * turn can carry a new steer — settleSteered already read the queue, and the final write
- * would strand new text on the settled card — so the board does not accept it; the 409
+ * settleSteered's read of the queued steer to the settle's final card write, and for a
+ * merge from its last read before the push (holdForMessage, OTTR-1811). The steer
+ * routes refuse these keys inside their store transaction (applySteer, steer/edit): in the
+ * window no turn can carry a new steer — the settle already read the queue, and the final
+ * write would strand new text on the settled card — so the board does not accept it; the 409
  * tells the user to send the message again in a moment. After the final write the
  * window reopens: a queued card takes steering again, and a card that runs its
  * second-model check accepts a steer that the send-back queues under its text. The
@@ -10961,8 +10963,38 @@ export function createTurnLoop(
 		if (st.result.outcome?.status === "superseded") return;
 		st.prNext = await leftCardsPark(st);
 		if (st.prNext !== null) return;
-		if (st.header.settings.prMode === true) await shipPrCard(st);
+		// OTTR-1811: a waiting message holds the merge before any audit, gate, or push.
+		// For PR mode this read is the last one before the push, so it closes the card;
+		// a direct merge reads again right before its fast-forward (serverPush).
+		const prMode = st.header.settings.prMode === true;
+		if (await holdForMessage(st, prMode)) return;
+		if (prMode) await shipPrCard(st);
 		else await auditMergeHold(st);
+	}
+
+	/** OTTR-1811: a merge does not land before its agent reads a person's message. True
+	 * holds an integrated merge: the card goes back to merging/queued with the message,
+	 * and nothing is pushed. With `close`, the same store transaction as the read shuts the
+	 * steer window (steerClosed) until the final card write, so no message falls between
+	 * this read and the push; the route refuses later messages. */
+	async function holdForMessage(
+		st: TurnSettle,
+		close: boolean,
+	): Promise<boolean> {
+		if (st.result.outcome?.status !== "integrated") return false;
+		const held = await st.store.transaction(async () => {
+			const row = await st.store.getTask(st.id);
+			if (row !== null && personMessage(row)) return true;
+			if (close) steerClosed.set(st.key, st.mx);
+			return false;
+		});
+		if (held) {
+			await st.log(
+				"- merge held: a message waits for the agent; the next merge turn reads it before any push",
+			);
+			st.prNext = { stage: "merging", state: "queued", needsReason: null };
+		}
+		return held;
 	}
 
 	/** The safety net of a merge batch (docs/specs/merge-batch.md): parks an integrated lead
@@ -11403,6 +11435,9 @@ export function createTurnLoop(
 				);
 			}
 		}
+		// OTTR-1811: the last read before the target moves. A retry push and the push
+		// after an automatic rebase run behind this closed window.
+		if (await holdForMessage(st, true)) return { status: "skipped" as const };
 		if (st.result.outcome?.status === "integrated")
 			await rewindForRebasedCard(st);
 		return ops

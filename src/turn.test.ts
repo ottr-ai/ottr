@@ -3062,6 +3062,62 @@ describe("turn loop", () => {
 		);
 	});
 
+	test.each([
+		["the agent run", 0],
+		["the root test gate", 1],
+	])(
+		"OTTR-1811: a message during %s holds the ottr merge, after %i gate runs",
+		async (when, gateRuns) => {
+			const store = await freshOttrStore();
+			const record = baseRecord();
+			const message = { pendingPrompt: "wait", pendingBy: "user" as const };
+			let id = "";
+			let gates = 0;
+			let pushes = 0;
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					// A follow-up turn would send the message again, without end.
+					holdFollowUps: true,
+					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+						await o.onSession?.("sess-1");
+						if (when === "the agent run") await store.updateTask(id, message);
+						const outcome: Outcome = {
+							status: "integrated",
+							summary: "did it",
+						};
+						return {
+							pid: 4242,
+							done: Promise.resolve(runResult({ outcome })),
+							kill: async () => {},
+						};
+					},
+					serverMergePush: async () => {
+						pushes++;
+						return { status: "pushed" as const, output: "" };
+					},
+					runRootTestGate: async () => {
+						gates++;
+						if (when === "the root test gate")
+							await store.updateTask(id, message);
+						return { ok: true as const, totalMs: 1, jobs: 1, redOnce: [] };
+					},
+				}),
+			);
+			id = (await store.createTask("merge please")).id;
+			await store.updateTask(id, { stage: "merging" });
+
+			await loop.runTurn(store.name, id);
+
+			expect([gates, pushes]).toEqual([gateRuns, 0]);
+			expect(await store.getTask(id)).toMatchObject({
+				stage: "merging",
+				state: "queued",
+				...message,
+			});
+		},
+	);
+
 	test("the root test gate never runs for another project's merge", async () => {
 		const store = await freshStore();
 		const record = baseRecord();
@@ -3778,6 +3834,7 @@ async function steerFixture(
 			rmSync(dir, { recursive: true, force: true });
 		},
 		steer: post("steer"),
+		steerEdit: post("steer/edit"),
 		reply: post("reply"),
 		validate: post("validate"),
 		restart: post("restart-session"),
@@ -13474,6 +13531,128 @@ describe("turn ci watch pinning", () => {
 			});
 			expect(f.s.batchReads).toBe(0);
 			expect(f.landed()).toBe("A work A");
+		});
+
+		describe("a message to a merging card (OTTR-1811)", () => {
+			const message = {
+				pendingPrompt: "wait, change X first",
+				pendingBy: "user" as const,
+			};
+
+			test.each(["direct", "PR"])(
+				"holds the %s merge until the next turn has read it",
+				async (mode) => {
+					const f = await batchFixture({ alone: true });
+					await f.s.store.setSettings({ prMode: mode === "PR" });
+					let prPushes = 0;
+					const loop = f.open({
+						prIntegrated: async () => true,
+						pushBranch: async () => {
+							prPushes++;
+							return { status: "pushed" as const, output: "" };
+						},
+						openPr: async () => ({
+							ok: true as const,
+							pr: { number: 7, url: "https://github.com/acme/repo/pull/7" },
+						}),
+					});
+					// A real app over the same store, for the route a person writes through.
+					const app = await steerFixture(
+						new Map([[f.s.store.name, fakeProject(f.s.store)]]),
+					);
+					f.s.onRun = async () => {
+						const text = message.pendingPrompt;
+						const res = await app.steer(f.s.store.name, f.a.id, { text });
+						expect(res.status).toBe(200);
+					};
+					try {
+						await loop.runTurn(f.s.store.name, f.a.id);
+					} finally {
+						await app.close();
+					}
+					expect([f.landed(), prPushes]).toEqual(["", 0]);
+					expect(await f.task(f.a)).toMatchObject({
+						stage: "merging",
+						state: "queued",
+						needsReason: null,
+						...message,
+					});
+					expect(await logText(f.s.store, f.a.id)).toContain("- merge held:");
+					await loop.runTurn(f.s.store.name, f.a.id);
+					expect(f.record.runs[1]!.prompt).toContain(message.pendingPrompt);
+					expect([f.landed(), prPushes]).toEqual(
+						mode === "PR" ? ["", 1] : ["A work A", 0],
+					);
+				},
+			);
+
+			test("once the card is closed for the push, a message is refused; a board note holds nothing", async () => {
+				const f = await batchFixture({ alone: true });
+				const app = await steerFixture(
+					new Map([[f.s.store.name, fakeProject(f.s.store)]]),
+				);
+				// The first push, its retry, and the push after the automatic rebase.
+				const pushes = ["failed", "rejected", "pushed"] as const;
+				const refused: string[] = [];
+				let calls = 0;
+				const note = {
+					pendingPrompt: "Supervisor: a note",
+					pendingBy: "supervisor" as const,
+				};
+				const loop = f.open({
+					// The board writes its note during the run, after the turn took its input.
+					startRun: async () => ({
+						pid: 4242,
+						get done() {
+							return f.s.store
+								.updateTask(f.a.id, note)
+								.then(() => runResult({ outcome: f.s.outcome }));
+						},
+						kill: async () => {},
+					}),
+					rebaseTargetBranch: async () => ({
+						ok: true as const,
+						tip: f.a.head,
+					}),
+					runMergeGates: async () => ({ ok: true, output: "" }),
+					serverMergePush: async () => {
+						for (const send of [app.steer, app.steerEdit, app.reply]) {
+							const res = await send(f.s.store.name, f.a.id, { text: "wait" });
+							const { error } = (await res.json()) as { error: string };
+							refused.push(`${res.status} ${error}`);
+						}
+						const status = pushes[calls++]!;
+						return status === "pushed"
+							? { status, output: "" }
+							: { status, error: status };
+					},
+				});
+				try {
+					await loop.runTurn(f.s.store.name, f.a.id);
+				} finally {
+					await app.close();
+				}
+				const ending =
+					"409 the turn is ending; send your message again in a moment";
+				const each = [ending, ending, "409 task is not waiting for you"];
+				expect(refused).toEqual([...each, ...each, ...each]);
+				expect(await f.task(f.a)).toMatchObject(note);
+			});
+
+			test("a held lead keeps its riders, and a card with a message does not ride", async () => {
+				const f = await batchFixture();
+				await f.s.store.updateTask(f.b.id, message);
+				f.s.onRun = () => f.s.store.updateTask(f.a.id, message);
+				const loop = f.open();
+				await loop.runTurn(f.s.store.name, f.a.id);
+				expect(f.landed()).toBe("");
+				await loop.runTurn(f.s.store.name, f.a.id);
+				expect(f.landed()).toBe("A work A\nC work C");
+				expect(await f.task(f.b)).toMatchObject({
+					state: "queued",
+					...message,
+				});
+			});
 		});
 	});
 

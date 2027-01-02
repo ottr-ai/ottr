@@ -11063,15 +11063,21 @@ export async function createApp(deps: AppDeps) {
 		// The final transaction refuses a changed task snapshot.
 		// Queued images stay; this edits the words. A human rewrote the text, so it is
 		// no longer the supervisor's park even when the queue carried one.
-		const res = await applyUserEdit(
-			e,
-			task,
-			{
-				pendingPrompt: text.trim(),
-				pendingBy: "user",
-				pendingFeedback: false,
-			},
-			r.body,
+		// OTTR-1811: an edit turns a queued board note into a person's message, so the
+		// closed window refuses it like a steer, in the same transaction as the write.
+		const res = await e.store.transaction(async () =>
+			steerClosed.has(`${e.name}/${task.id}`)
+				? steerEnding()
+				: await applyUserEdit(
+						e,
+						task,
+						{
+							pendingPrompt: text.trim(),
+							pendingBy: "user",
+							pendingFeedback: false,
+						},
+						r.body,
+					),
 		);
 		if (res instanceof Response) return res;
 		return json(await taskView(e, res));

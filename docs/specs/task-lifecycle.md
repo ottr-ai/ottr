@@ -409,6 +409,8 @@ PR-review replies branch before the ordinary needs-you test. [`prReviewReply`, `
 
 Steering itself is metadata-only. [`steerStateRefusal` and `applySteer`, `app.ts:9403-9455`](../../src/app.ts#L9403-L9455) accept running/preparing/queued cards through the route's null-latch guard. `applySteer` appends pending text/images and clears the hold at line 9436 without a lifecycle patch. `settleSteered` later turns that pending text into a queued `Next`.
 
+A merge turn that reports `integrated` reads the queue before it pushes (`holdForMessage`). When a message of a person waits (`personMessage`), the board pushes nothing, and the card goes to merging/queued with that message. The last read before the fast-forward (in PR mode, before the branch push) closes the card for new messages (`steerClosed`) in one store transaction. The integration proof of classify needs the push, so the push comes before `settleSteered`.
+
 ## Cancellation, stop, and kept worktrees
 
 The cancellation latch is independent of stage/state. Cancellation is not universally terminal in the writer layer.

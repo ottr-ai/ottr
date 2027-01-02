@@ -1056,9 +1056,22 @@ function mergeSlot(
 	return queued.find((t) => mergeReady(live, t, o)) ?? null;
 }
 
+/** A message of a person that the card's next turn must read: pictures, or queued text of
+ * the user other than "." (that only continues the turn). */
+export function personMessage(
+	t: Pick<Task, "pendingBy" | "pendingPrompt" | "pendingImages">,
+): boolean {
+	return (
+		t.pendingImages.length > 0 ||
+		(t.pendingBy === "user" &&
+			t.pendingPrompt !== null &&
+			t.pendingPrompt !== ".")
+	);
+}
+
 /** A merge turn with nothing special about it: no review or release, no pull request, no
- * approved or parked hold, and no text or picture of a person ("." only continues the turn).
- * Only such a card leads a batch or rides in one (docs/specs/merge-batch.md). */
+ * approved or parked hold, and no message of a person (personMessage). Only such a card
+ * leads a batch or rides in one (docs/specs/merge-batch.md). */
 export function plainMerge(
 	t: Pick<
 		Task,
@@ -1085,12 +1098,7 @@ export function plainMerge(
 		t.updateMergeHead === null &&
 		t.forkMergeHead === null &&
 		t.holdHead === null &&
-		t.pendingImages.length === 0 &&
-		!(
-			t.pendingBy === "user" &&
-			t.pendingPrompt !== null &&
-			t.pendingPrompt !== "."
-		)
+		!personMessage(t)
 	);
 }
 
