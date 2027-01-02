@@ -22006,6 +22006,11 @@ describe("turn update-card merge hold (U7)", () => {
 			["the branch has no commit", {}, { base: "sha-2" }],
 			["a work turn", {}, { stage: "in_progress" }],
 			["a person wrote", {}, { pendingPrompt: "Also X.", pendingBy: "user" }],
+			[
+				"a person sent only a picture",
+				{},
+				{ pendingPrompt: ".", pendingBy: "user", pendingImages: ["a.png"] },
+			],
 			["an approved merge hold", {}, { updateMergeHead: "sha-2" }],
 			["a release", {}, { releaseVersion: "v1.0.0" }],
 			["a pull request", {}, { prNumber: 7 }],

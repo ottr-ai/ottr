@@ -8230,7 +8230,7 @@ export function createTurnLoop(
 			header.settings.prMode === true ||
 			task.prNumber !== null ||
 			(task.updateMergeHead ?? task.forkMergeHead) !== null ||
-			(task.pendingBy === "user" && task.pendingPrompt !== ".")
+			personMessage(task)
 		)
 			return false;
 		const head = await ops
